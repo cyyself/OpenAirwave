@@ -1,0 +1,64 @@
+# OpenAirwave — Single RTL-SDR VHF Airband Quickstart Configuration
+# Covers a 2.4 MHz slice of VHF Airband (118.0 - 120.4 MHz). Edit frequencies for your local airport.
+
+[server]
+bind_addr = "127.0.0.1:8073"
+recordings_dir = "./data/recordings"
+db_path = "./data/openairwave.db"
+max_recordings_mb = 4096
+web_dir = "./web"
+admin_password = ""
+require_login_for_audio = false
+max_dynamic_listeners = 8
+default_device_id = "rtlsdr-airband"
+default_channel_id = "local-tower"
+default_colormap = "openwebrx"
+default_tab = "timeline"
+
+[dsp]
+backend = "auto"
+fft_size = 4096
+waterfall_fps = 20
+audio_sample_rate = 24000
+
+[stt]
+enabled = false
+endpoint = "http://127.0.0.1:8090/v1/audio/transcriptions"
+model = "Qwen/Qwen3-ASR-1.7B"
+language = "auto"
+default_prompt = "Air Traffic Control VHF radio communication. Tower, Approach, Ground, Runway, QNH, Cleared for takeoff, Cleared to land."
+timeout_secs = 20
+
+[llm]
+enabled = false
+endpoint = "https://api.deepseek.com/v1/chat/completions"
+api_key = ""
+model = "deepseek-flash"
+timeout_secs = 12
+
+[[devices]]
+id = "rtlsdr-airband"
+name = "RTL-SDR · VHF Airband"
+driver = "rtlsdr"
+soapy_args = "driver=rtlsdr"
+center_freq_hz = 119200000
+sample_rate_hz = 2400000
+gain_db = 38.0
+agc = false
+ring_buffer_secs = 15.0
+enabled = true
+auto_scan = true
+auto_scan_threshold_db = 12.0
+auto_scan_max_channels = 6
+auto_scan_grid_hz = 25000
+
+[[channels]]
+id = "local-tower"
+name = "Local Tower"
+device_id = "rtlsdr-airband"
+freq_hz = 118725000
+mode = "am"
+bandwidth_hz = 10000
+squelch_db = 6.5
+record = true
+stt_enabled = true

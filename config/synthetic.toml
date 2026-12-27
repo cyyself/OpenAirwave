@@ -1,0 +1,60 @@
+# OpenAirwave — Hardware-Free Synthetic Demo Configuration
+# Run with: ./target/release/openairwave config/synthetic.toml
+
+[server]
+bind_addr = "127.0.0.1:8073"
+recordings_dir = "./data/recordings"
+db_path = "./data/openairwave.db"
+max_recordings_mb = 512
+web_dir = "./web"
+admin_password = ""
+require_login_for_audio = false
+max_dynamic_listeners = 8
+default_device_id = "demo-synth"
+default_channel_id = "demo-tower"
+default_colormap = "openwebrx"
+default_tab = "timeline"
+
+[dsp]
+backend = "auto"
+fft_size = 4096
+waterfall_fps = 20
+audio_sample_rate = 24000
+
+[stt]
+enabled = false
+endpoint = "http://127.0.0.1:8090/v1/audio/transcriptions"
+model = "Qwen/Qwen3-ASR-1.7B"
+language = "auto"
+default_prompt = "Air Traffic Control VHF radio communication."
+timeout_secs = 20
+
+[llm]
+enabled = false
+endpoint = "https://api.deepseek.com/v1/chat/completions"
+api_key = ""
+model = "deepseek-flash"
+timeout_secs = 12
+
+[[devices]]
+id = "demo-synth"
+name = "Synthetic Demo · VHF Airband"
+driver = "synthetic"
+soapy_args = "driver=synthetic"
+center_freq_hz = 120000000
+sample_rate_hz = 2400000
+gain_db = 30.0
+ring_buffer_secs = 15.0
+enabled = true
+auto_scan = false
+
+[[channels]]
+id = "demo-tower"
+name = "Demo Tower"
+device_id = "demo-synth"
+freq_hz = 119500000
+mode = "am"
+bandwidth_hz = 10000
+squelch_db = 6.0
+record = false
+stt_enabled = false

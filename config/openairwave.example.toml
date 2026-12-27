@@ -1,0 +1,150 @@
+[server]
+# Keep bound to 127.0.0.1 for local-only use. If binding to a LAN/public interface,
+# set a strong admin_password, enable require_login_for_audio = true, and ensure compliance
+# with local radio communications and data-security regulations.
+bind_addr = "127.0.0.1:8073"
+recordings_dir = "./data/recordings"
+db_path = "./data/openairwave.db"
+# Maximum disk space (MiB) for WAV recordings; oldest files are pruned automatically (0 = unlimited)
+max_recordings_mb = 2048
+web_dir = "./web"
+# Leave admin_password empty to auto-generate a secure password on startup (printed to logs),
+# or set OPENAIRWAVE_ADMIN_PASSWORD in your environment.
+admin_password = ""
+require_login_for_audio = false
+max_dynamic_listeners = 8
+# Optional default startup profile when visitors open the WebUI
+default_device_id = "b210-airband"
+default_channel_id = "atc-tower"
+default_colormap = "openwebrx"
+default_tab = "timeline"
+
+[dsp]
+# "auto" (prefers Vulkan RADV), "vulkan", or "cpu"
+backend = "auto"
+# Wideband FFT size for shared spectrum + Overlap-Save Batch DDC
+fft_size = 65536
+waterfall_fps = 20
+audio_sample_rate = 24000
+
+[stt]
+enabled = false
+endpoint = "http://127.0.0.1:8090/v1/audio/transcriptions"
+model = "whisper-large-v3-turbo"
+language = "auto"
+default_prompt = "Air Traffic Control (ATC) VHF radio communication. Tower, Approach, Ground, Departure, Runway, QNH, Cleared for takeoff, Cleared to land."
+timeout_secs = 20
+
+[llm]
+# Optional OpenAI-compatible LLM for automatic ICAO/IATA flight callsign extraction & ATC phonetic cleanup
+enabled = false
+endpoint = "https://api.deepseek.com/v1/chat/completions"
+api_key = ""
+model = "deepseek-flash"
+timeout_secs = 12
+
+[adsb]
+# Optional read-only readsb / dump1090 aircraft.json correlation for the Flights tab
+enabled = false
+aircraft_json_url = "http://127.0.0.1:8080/data/aircraft.json"
+poll_secs = 3
+
+# Device 1: USRP B210 covering full VHF Airband (116 - 140 MHz)
+[[devices]]
+id = "b210-airband"
+name = "USRP B210 · VHF Airband"
+driver = "uhd"
+soapy_args = "driver=uhd,type=b200,num_recv_frames=128"
+antenna = "TX/RX"
+center_freq_hz = 128000000
+sample_rate_hz = 24000000
+gain_db = 40.0
+agc = false
+freq_offset_hz = 0
+invert_spectrum = false
+ppm_correction = 0.0
+ring_buffer_secs = 12.0
+max_ring_buffer_mb = 1200
+enabled = true
+
+# Device 2: RTL-SDR Blog V4 for local FM Broadcast or secondary VHF band
+[[devices]]
+id = "rtlsdr-fm"
+name = "RTL-SDR V4 · FM Broadcast"
+driver = "rtlsdr"
+soapy_args = "driver=rtlsdr"
+center_freq_hz = 98000000
+sample_rate_hz = 2400000
+gain_db = 32.0
+agc = false
+freq_offset_hz = 0
+invert_spectrum = false
+ppm_correction = 0.0
+ring_buffer_secs = 30.0
+max_ring_buffer_mb = 300
+enabled = true
+
+# Device 3 (Optional): RX888 with external 100 MHz hardware downconverter for Airband
+[[devices]]
+id = "rx888-airband"
+name = "RX888 · Shifter Airband"
+driver = "SDDC"
+soapy_args = "driver=SDDC"
+center_freq_hz = 128000000
+sample_rate_hz = 32000000
+gain_db = 20.0
+agc = false
+# Hardware downconverter LO = +100 MHz (maps 112-144 MHz RF -> 12-44 MHz IF)
+freq_offset_hz = 100000000
+invert_spectrum = false
+ppm_correction = 0.0
+ring_buffer_secs = 10.0
+max_ring_buffer_mb = 1400
+enabled = false
+
+# Example pinned channels (each becomes one row in the GPU Batch DDC matrix)
+[[channels]]
+id = "atc-tower"
+name = "Tower 119.325"
+device_id = "b210-airband"
+freq_hz = 119325000
+mode = "am"
+bandwidth_hz = 10000
+squelch_db = 6.0
+record = true
+stt_enabled = true
+# rtmp_url = "rtmp://127.0.0.1:1935/live/atc-tower"
+# tcp_bind = "0.0.0.0:9101"
+
+[[channels]]
+id = "atc-approach"
+name = "Approach 121.425"
+device_id = "b210-airband"
+freq_hz = 121425000
+mode = "am"
+bandwidth_hz = 10000
+squelch_db = 6.0
+record = true
+stt_enabled = true
+
+[[channels]]
+id = "acars-1"
+name = "ACARS 131.225"
+device_id = "b210-airband"
+freq_hz = 131225000
+mode = "acars"
+bandwidth_hz = 10000
+squelch_db = 4.5
+record = false
+stt_enabled = false
+
+[[channels]]
+id = "vdl2-1"
+name = "VDL2 136.725"
+device_id = "b210-airband"
+freq_hz = 136725000
+mode = "vdl2"
+bandwidth_hz = 25000
+squelch_db = 4.5
+record = false
+stt_enabled = false

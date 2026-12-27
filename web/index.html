@@ -1,0 +1,725 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>OpenAirwave</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23090a0d'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23f59e0b'/%3E%3Ccircle cx='16' cy='16' r='10' fill='none' stroke='%23f59e0b' stroke-width='2' stroke-opacity='0.55'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/vendor/leaflet.css" />
+  <link rel="stylesheet" href="/styles.css?v=20261226j" />
+</head>
+<body>
+  <div class="app">
+    <!-- Minimalist Topbar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-title">OpenAirwave</span>
+        </div>
+        <div id="device-switcher" class="seg-switcher"></div>
+      </div>
+
+      <div class="topbar-right">
+        <div id="metar-ribbon" class="metar-ribbon hidden" title="Live Airport METAR Weather"></div>
+        <div id="telemetry-pill" class="telemetry-pill" title="DSP Telemetry">
+          <span id="stat-backend">--</span>
+          <span class="sep">·</span>
+          <span id="stat-ms">0.0ms</span>
+          <span class="sep">·</span>
+          <span id="stat-vfo">VFO 0/8</span>
+        </div>
+        <button id="btn-focus-feed" class="hud-btn" title="Hide SDR waterfall &amp; tuner to view full-screen Map / Flights">⛶ <span data-i18n="focus_feed">Focus</span></button>
+        <button id="btn-code-mode" class="hud-btn" title="Toggle Flight Code Display: ICAO (UAL0179) / IATA (UA0179)">ICAO</button>
+        <button id="btn-tz" class="hud-btn" title="Toggle UTC (Zulu) / Local Time">LOCAL</button>
+        <select id="lang-select" class="hud-select" title="Language">
+          <option value="en">EN</option>
+          <option value="zh">中文</option>
+          <option value="ja">日本語</option>
+          <option value="de">DE</option>
+        </select>
+        <button id="btn-open-settings" class="icon-btn">⚙️ <span data-i18n="settings">Settings</span></button>
+      </div>
+    </header>
+
+    <!-- Zoomable Spectrum + Waterfall Stage -->
+    <section class="rf-stage">
+      <div class="wf-hud" id="wf-hud">
+        <div class="hud-seg">
+          <button id="btn-wf-replay" class="hud-btn active" title="Waterfall click mode: ⏪ Replay history vs 🎯 Live tune (Right-click or Shift+Click always replays)">⏪ Replay</button>
+        </div>
+        <span class="sep">|</span>
+        <div class="hud-seg">
+          <button class="hud-btn active" data-zoom="1">1x</button>
+          <button class="hud-btn" data-zoom="4">4x</button>
+          <button class="hud-btn" data-zoom="12">12x</button>
+          <button class="hud-btn" data-zoom="32">32x</button>
+          <button class="hud-btn" data-zoom="128">128x</button>
+          <button class="hud-btn" id="btn-center-view" data-i18n-title="center_view" title="Center on tuned frequency"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" style="vertical-align:-2px"><circle cx="8" cy="8" r="4.5"/><path d="M8 1.5v2.5M8 12v2.5M1.5 8H4M12 8h2.5"/></svg></button>
+        </div>
+        <span id="wf-source-sep" class="sep hidden">|</span>
+        <div id="wf-source-seg" class="hud-seg hidden" data-i18n-title="wf_src_title" title="Waterfall Spectrum Source"></div>
+        <div class="wf-hud-right">
+          <select id="colormap-select" class="hud-select" title="Waterfall Colormap">
+            <option value="openwebrx">OpenWebRX</option>
+            <option value="blackgold">Black-Gold</option>
+            <option value="inferno">Inferno</option>
+            <option value="thermal">Thermal</option>
+            <option value="mono">Mono</option>
+          </select>
+          <span class="mono-dim" data-i18n="wf_gain_lbl" style="font-size:10.5px">Gain</span>
+          <input id="wf-gain-slider" class="hud-range" type="range" min="-15" max="25" step="1" value="0" data-i18n-title="wf_gain" title="Waterfall contrast" />
+        </div>
+      </div>
+      <div class="ruler-wrap">
+        <canvas id="ruler-canvas"></canvas>
+      </div>
+      <div class="spectrum-wrap" id="spectrum-wrap">
+        <canvas id="spectrum-canvas"></canvas>
+        <div id="pin-layer" class="pin-layer"></div>
+      </div>
+      <div class="waterfall-wrap" id="waterfall-wrap">
+        <canvas id="waterfall-canvas"></canvas>
+        <div id="tuner-cursor" class="tuner-cursor">
+          <div id="tuner-passband" class="tuner-passband"></div>
+          <div class="tuner-needle"></div>
+        </div>
+        <div id="hover-tooltip" class="hover-tooltip hidden"></div>
+      </div>
+    </section>
+
+    <!-- Golden Two-Column Lower Cockpit -->
+    <main class="lower-grid">
+      <!-- Left Column: Tactile Tuner + Always-Visible Channel Rack -->
+      <aside class="left-rack">
+        <div class="tuner-card">
+          <div class="tuner-freq-row">
+            <button id="btn-step-down" class="step-btn" title="Step Down">−25k</button>
+            <div class="freq-display">
+              <input id="freq-input" class="freq-input" type="text" inputmode="decimal" value="119.325" spellcheck="false" />
+              <span class="freq-unit">MHz</span>
+              <button id="btn-step-cycle" class="mini-pill" title="Channel Step (25k / 8.33k / 12.5k / 5k)" style="margin-left:4px;font-size:10px;padding:2px 5px">25k</button>
+            </div>
+            <button id="btn-step-up" class="step-btn" title="Step Up">+25k</button>
+          </div>
+
+          <div class="tuner-mode-row">
+            <div class="mode-seg" id="mode-pills">
+              <button data-mode="am" class="mode-btn active">AM</button>
+              <button data-mode="nfm" class="mode-btn">NFM</button>
+              <button data-mode="wfm" class="mode-btn">WFM</button>
+              <button data-mode="usb" class="mode-btn">USB</button>
+              <button data-mode="lsb" class="mode-btn">LSB</button>
+            </div>
+            <button id="btn-audio" class="btn-listen">▶ <span data-i18n="listen">Listen</span></button>
+          </div>
+
+          <div id="audio-div-row" class="tuner-sub-row hidden" style="justify-content:space-between;gap:6px">
+            <span class="sub-lbl" data-i18n="audio_div_lbl">RX</span>
+            <div id="audio-div-seg" class="hud-seg" style="flex:1;justify-content:flex-end;flex-wrap:wrap"></div>
+          </div>
+
+          <div class="tuner-sub-row">
+            <span class="sub-lbl" data-i18n="rewind">Rewind</span>
+            <button class="mini-pill ts-btn" data-offset="10">-10s</button>
+            <button class="mini-pill ts-btn" data-offset="5">-5s</button>
+            <input id="ts-slider" class="dark-range" type="range" min="0" max="12" step="0.5" value="0" />
+            <button id="btn-live" class="live-chip">● <span data-i18n="live">LIVE</span></button>
+          </div>
+
+          <div class="tuner-sub-row">
+            <span class="sub-lbl" data-i18n="squelch">Squelch</span>
+            <button id="btn-auto-sql" class="mini-pill active" title="Auto SNR Squelch (above noise floor)">AUTO</button>
+            <input id="squelch-slider" class="dark-range" type="range" min="2.0" max="20" step="0.5" value="7" />
+            <span id="squelch-val" class="mono-dim">SNR +7.0 dB</span>
+            <button id="btn-nr" class="mini-pill" title="Frontend Noise Reduction (playback only)">NR</button>
+            <button id="btn-tail-cut" class="mini-pill active" title="Lookahead Squelch-Tail Cutter (mutes 0.25-0.5s unkey static burst)">TAIL</button>
+            <div class="vu-track"><div id="vu-bar" class="vu-fill"></div></div>
+          </div>
+          <div class="tuner-sub-row" style="justify-content:space-between;font-size:11px;margin-top:2px">
+            <span id="smeter-readout" class="mono-dim">S-Meter: -- dB · SNR -- dB</span>
+            <div style="display:flex;gap:6px;align-items:center">
+              <button id="btn-bw-cycle" class="mini-pill" title="IF Passband Bandwidth (6k / 8k / 10k / 12k / 15k)" style="font-size:10px;padding:1px 6px">BW 10k</button>
+              <span id="sql-state-pill" class="mono-dim">MUTED</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="channel-rack" id="channel-rack">
+          <div class="rack-header">
+            <button id="btn-rack-toggle" class="rack-toggle-btn" type="button" title="Expand / Collapse Channels">
+              <span class="rack-title" data-i18n="channels">Channels</span>
+              <span class="rack-chev">▾</span>
+            </button>
+            <div class="rack-filters">
+              <button id="btn-ch-sort" class="mini-pill" title="Sort channels: Frequency / Name / Default">⇅ Freq</button>
+              <button id="btn-scanner" class="mini-pill" title="Auto-scan active pinned channels">SCAN</button>
+              <button class="rf-btn active" data-filter="all" data-i18n="filter_all">All</button>
+              <button class="rf-btn" data-filter="pinned" data-i18n="filter_pinned">Pinned</button>
+              <button class="rf-btn" data-filter="auto"><span data-i18n="filter_auto">Auto</span> <span id="cnt-auto">0</span></button>
+            </div>
+          </div>
+          <div id="channel-list" class="channel-list"></div>
+        </div>
+      </aside>
+
+      <!-- Right Column: Clean Intelligence Feed -->
+      <section class="right-feed">
+        <nav class="feed-nav">
+          <div class="feed-tabs">
+            <button class="feed-tab active" data-tab="timeline"><span data-i18n="tab_timeline">Multi-Track</span></button>
+            <button class="feed-tab" data-tab="flights">✈ <span data-i18n="tab_flights">Flights</span> <span id="cnt-flt" class="cnt-pill">0</span></button>
+            <button class="feed-tab" data-tab="radar">🗺 <span data-i18n="tab_radar">Map</span> <span id="cnt-adsb" class="cnt-pill">0</span></button>
+            <button class="feed-tab" data-tab="transcripts"><span data-i18n="tab_atc">ATC Transcripts</span> <span id="cnt-tr" class="cnt-pill">0</span></button>
+            <button class="feed-tab" data-tab="recordings"><span data-i18n="tab_rec">Recordings</span> <span id="cnt-rec" class="cnt-pill">0</span></button>
+            <button class="feed-tab" data-tab="aviation"><span data-i18n="tab_av">ACARS / VDL2</span> <span id="cnt-av" class="cnt-pill">0</span></button>
+          </div>
+          <div class="feed-status">
+            <span id="notice-banner" class="notice-banner hidden"></span>
+            <span id="stt-status" class="stt-chip">STT ● --</span>
+          </div>
+        </nav>
+
+        <!-- Hidden global inline audio player for one-tap replay -->
+        <div id="mini-player" class="mini-player hidden">
+          <span id="rec-now-playing" class="mono-dim" data-i18n="playing">Playing</span>
+          <audio id="rec-audio" controls></audio>
+          <button id="btn-close-player" class="mini-close">✕</button>
+        </div>
+
+        <div id="tab-timeline" class="feed-panel active timeline-panel">
+          <div class="tl-toolbar">
+            <div class="tl-zoom-group">
+              <button class="mini-pill tl-win-btn" data-secs="60">1m</button>
+              <button class="mini-pill tl-win-btn active" data-secs="300">5m</button>
+              <button class="mini-pill tl-win-btn" data-secs="1800">30m</button>
+              <button class="mini-pill tl-win-btn" data-secs="7200">2h</button>
+              <button class="mini-pill tl-win-btn" data-secs="21600">6h</button>
+            </div>
+            <span id="tl-disk-badge" class="mono-dim">Multi-Track</span>
+            <button id="btn-tl-follow" class="live-chip">● <span data-i18n="tl_auto">AUTO</span></button>
+          </div>
+          <div class="tl-scroll-x">
+            <div class="tl-container">
+              <div class="tl-ruler-row">
+                <div class="tl-head-spacer" data-i18n="tl_track">TRACK</div>
+                <div id="tl-ruler" class="tl-ruler"></div>
+              </div>
+              <div id="tl-tracks" class="tl-tracks"></div>
+            </div>
+          </div>
+          <!-- Persistent Multi-Line Full Transcript Inspector -->
+          <div id="tl-inspector" class="tl-inspector">
+            <div class="tl-insp-head">
+              <span id="tl-insp-meta" class="mono-dim" data-i18n="tl_insp_hint">Click or tap any clip on the timeline to inspect full text &amp; play</span>
+              <div style="display:flex;gap:6px;align-items:center">
+                <button id="tl-insp-edit" class="btn-clip hidden" title="Edit & verify transcript in SQLite">✎</button>
+                <button id="tl-insp-star" class="btn-clip hidden" title="Bookmark">☆</button>
+                <button id="tl-insp-copy" class="btn-clip hidden" title="Copy">📋</button>
+                <a id="tl-insp-dl" class="btn-clip hidden" download title="Download WAV">⬇ WAV</a>
+                <button id="tl-insp-play" class="btn-clip hidden">▶ <span data-i18n="play">Play</span></button>
+              </div>
+            </div>
+            <div id="tl-insp-text" class="tl-insp-text"></div>
+          </div>
+        </div>
+
+        <div id="tab-flights" class="feed-panel">
+          <div class="flt-toolbar">
+            <input id="flt-search" class="field-input flt-search" type="text" data-i18n-placeholder="flt_search_ph" placeholder="Filter flight callsign (e.g. UAL0179)..." />
+            <select id="flt-sort" class="hud-select" title="Sort flights">
+              <option value="recent">Recent</option>
+              <option value="nearest">Nearest</option>
+              <option value="alt">Lowest Alt</option>
+            </select>
+            <button id="btn-flt-active-only" class="mini-pill" title="Show only flights heard in last 20m or live on ADS-B">Active &lt;20m</button>
+            <button id="btn-toggle-radar" class="mini-pill" title="Open ADS-B Radar Map">🗺 Map</button>
+            <span id="flt-summary" class="mono-dim">0 active</span>
+          </div>
+          <div id="flight-list" class="chat-stream">
+            <div class="empty-hint" data-i18n="empty_flt">Waiting for decoded flight callsigns from ATC / ACARS...</div>
+          </div>
+        </div>
+
+        <div id="tab-radar" class="feed-panel radar-panel">
+          <div id="radar-wrap" class="radar-wrap">
+            <div class="radar-topbar">
+              <div class="radar-mode-seg">
+                <button id="btn-radar-map" class="mini-pill active" type="button">🗺 Map</button>
+                <button id="btn-radar-scope" class="mini-pill" type="button">◎ Scope</button>
+                <select id="radar-tile-select" class="hud-select" title="Map Tile Layer" style="padding:2px 6px;font-size:10.5px">
+                  <option value="osm">OpenStreetMap</option>
+                  <option value="arcgis">ArcGIS Dark</option>
+                  <option value="carto">CARTO Dark</option>
+                  <option value="none">No Tiles</option>
+                </select>
+              </div>
+              <div class="radar-range-row">
+                <span class="mono-dim">Range</span>
+                <button class="mini-pill radar-rng-btn" data-nm="15">15 NM</button>
+                <button class="mini-pill radar-rng-btn" data-nm="30">30 NM</button>
+                <button class="mini-pill radar-rng-btn active" data-nm="60">60 NM</button>
+                <button class="mini-pill radar-rng-btn" data-nm="120">120 NM</button>
+                <button class="mini-pill radar-rng-btn" data-nm="200">200 NM</button>
+              </div>
+              <span id="radar-stats" class="radar-stats mono-dim">60 NM · 0 targets</span>
+            </div>
+            <div id="radar-map" class="radar-map-box"></div>
+            <div id="radar-scope-box" class="radar-scope-box hidden">
+              <canvas id="radar-canvas" width="340" height="340"></canvas>
+              <div class="radar-legend mono-dim">
+                <div class="radar-key-list">
+                  <div><span style="color:#34d399">▲</span> ADS-B Live</div>
+                  <div><span style="color:#fbbf24">▲</span> VHF + ADS-B Active</div>
+                  <div><span style="color:#f43f5e">▲</span> Emergency (7700/7600/7500)</div>
+                </div>
+                <div class="radar-hint">Click any target to filter flight</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-transcripts" class="feed-panel">
+          <div class="flt-toolbar">
+            <input id="tr-search" class="field-input flt-search" type="text" placeholder="Search transcripts / callsign..." />
+            <button id="btn-tr-star-filter" class="mini-pill" title="Bookmarked only">★</button>
+          </div>
+          <div id="transcript-list" class="chat-stream">
+            <div class="empty-hint" data-i18n="empty_atc">Waiting for voice activity to transcribe...</div>
+          </div>
+        </div>
+
+        <div id="tab-recordings" class="feed-panel">
+          <div class="av-bar">
+            <select id="rec-ch-filter" class="hud-select" title="Filter by channel / frequency" style="min-width:190px">
+              <option value="all">All Frequencies</option>
+              <option value="auto">Auto-Discovered Only</option>
+            </select>
+            <input id="rec-search" class="hud-input" placeholder="Filter freq (e.g. 121.425) / channel..." style="flex:1;min-width:160px;max-width:280px" />
+          </div>
+          <div id="recording-list" class="chat-stream">
+            <div class="empty-hint" data-i18n="empty_rec">No recorded clips yet.</div>
+          </div>
+        </div>
+
+        <div id="tab-aviation" class="feed-panel">
+          <div class="av-bar">
+            <input id="av-search" class="hud-input" placeholder="Filter flight / tail / label / text..." style="max-width:210px" />
+            <div class="av-pills">
+              <button class="rf-btn av-proto-btn active" data-proto="all">All</button>
+              <button class="rf-btn av-proto-btn" data-proto="ACARS">ACARS</button>
+              <button class="rf-btn av-proto-btn" data-proto="VDL2">VDL2</button>
+            </div>
+            <div class="av-cat-pills">
+              <button class="rf-btn av-cat-btn active" data-cat="all" data-i18n="av_cat_all">All Types</button>
+              <button class="rf-btn av-cat-btn" data-cat="pdc" data-i18n="av_cat_pdc">PDC</button>
+              <button class="rf-btn av-cat-btn" data-cat="oooi" data-i18n="av_cat_oooi">OOOI</button>
+              <button class="rf-btn av-cat-btn" data-cat="wx" data-i18n="av_cat_wx">ATIS/WX</button>
+              <button class="rf-btn av-cat-btn" data-cat="pos" data-i18n="av_cat_pos">POS</button>
+              <button class="rf-btn av-cat-btn" data-cat="maint" data-i18n="av_cat_maint">Maint</button>
+            </div>
+            <label class="chk-line" style="font-size:11.5px;margin-left:auto"><input id="av-hide-ack" type="checkbox" checked /><span>Hide ACK / Link</span></label>
+          </div>
+          <div id="vdl2-stats-bar" class="vdl2-stats-bar hidden"></div>
+          <div id="aviation-list" class="chat-stream">
+            <div class="empty-hint" data-i18n="empty_av">Monitoring ACARS / VDL2 digital aviation channels...</div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-Over / Centered Settings & Admin Modal -->
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="modal-window">
+      <div class="modal-header">
+        <span class="modal-title">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;color:var(--amber)"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span data-i18n="modal_title">OpenAirwave Console</span>
+        </span>
+        <div style="display:flex;gap:8px;align-items:center">
+          <span id="modal-role-badge" class="role-chip mono-dim" data-i18n="guest">Guest</span>
+          <button id="btn-close-settings" class="icon-btn">✕ <span data-i18n="close">Close</span></button>
+        </div>
+      </div>
+
+      <!-- Locked Login Gate -->
+      <div id="admin-locked" class="modal-login">
+        <div class="login-badge">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        </div>
+        <h3 data-i18n="auth_title">Authentication Required</h3>
+        <p class="mono-dim" data-i18n="auth_desc">Enter admin password to unlock configuration, or listener password for audio.</p>
+        <div class="login-row">
+          <input id="login-pw-inline" class="field-input" type="password" data-i18n-placeholder="pw_placeholder" placeholder="Password..." />
+          <button id="btn-login-inline" class="btn-listen" data-i18n="login">Sign In</button>
+        </div>
+        <div id="login-msg-inline" class="err-msg"></div>
+        <button id="btn-logout-listener" class="nav-action danger hidden" style="margin-top:10px" data-i18n="logout">Sign Out</button>
+      </div>
+
+      <!-- Unlocked Admin Console -->
+      <div id="admin-console" class="modal-body hidden">
+        <nav class="modal-sidebar">
+          <button class="nav-item active" data-sec="sec-global">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span data-i18n="nav_global">Security &amp; Storage</span>
+          </button>
+          <button class="nav-item" data-sec="sec-sdr">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V3M8 7V5M6 14h.01M10 14h.01M14 14h4"/></svg>
+            <span data-i18n="nav_sdr">SDR &amp; Shifter</span>
+          </button>
+          <button class="nav-item" data-sec="sec-channels">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5M19.1 4.9c3.9 3.9 3.9 10.3 0 14.2M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><circle cx="12" cy="12" r="2"/></svg>
+            <span data-i18n="nav_channels">Channels &amp; Streams</span>
+          </button>
+          <button class="nav-item" data-sec="sec-stt">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v4M8 23h8"/></svg>
+            <span data-i18n="nav_stt">AI &amp; Dataset</span>
+          </button>
+          <button class="nav-item" data-sec="sec-adsb">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 3v9l6.3 6.3"/></svg>
+            <span>ADS-B &amp; Radar</span>
+          </button>
+          <div style="flex:1"></div>
+          <a href="/api/admin/export" target="_blank" class="nav-action">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+            <span data-i18n="export_toml">Export TOML</span>
+          </a>
+          <a href="/api/admin/dataset/export" target="_blank" class="nav-action">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+            <span data-i18n="export_dataset">Export Dataset (.jsonl)</span>
+          </a>
+          <button id="btn-logout" class="nav-action danger" data-i18n="logout">Sign Out</button>
+        </nav>
+
+        <div class="modal-content">
+          <!-- Section 1: Global, Storage & DSP -->
+          <div id="sec-global" class="cfg-sec active">
+            <div class="sec-head">
+              <h4 data-i18n="sec_global_title">Access Control, Storage &amp; DSP Engine</h4>
+              <span class="cfg-pill" data-i18n="cfg_restart_hint">Path/DSP changes apply on restart</span>
+            </div>
+
+            <div class="cfg-card">
+              <div class="cfg-card-title" data-i18n="card_access">Authentication &amp; Quotas</div>
+              <div class="grid-2">
+                <label class="field"><span data-i18n="admin_pw">Admin Password</span><input id="adm-srv-adminpw" class="field-input" type="password" /></label>
+                <label class="field"><span data-i18n="listener_pw">Listener Password (optional)</span><input id="adm-srv-listpw" class="field-input" type="password" data-i18n-placeholder="listpw_ph" placeholder="Leave blank for admin-only" /></label>
+                <label class="field"><span data-i18n="max_vfo">Max Free-Tuning VFO Slots</span><input id="adm-srv-maxdyn" class="field-input" type="number" min="0" max="64" /></label>
+                <label class="field"><span data-i18n="airport_icao">Airport ICAO (METAR Weather)</span><input id="adm-srv-icao" class="field-input" placeholder="e.g. KJFK,KLGA" /></label>
+              </div>
+              <label class="chk-line"><input id="adm-srv-reqlogin" type="checkbox" /><span data-i18n="req_login_audio">Require login to listen to live audio &amp; recordings</span></label>
+            </div>
+
+            <div class="cfg-card">
+              <div class="cfg-card-title" data-i18n="card_storage">Storage Paths &amp; Retention</div>
+              <div class="grid-2">
+                <label class="field"><span data-i18n="rec_dir">Recordings Directory (YYYY/MM/DD/HH/MM)</span><input id="adm-srv-recdir" class="field-input" placeholder="./data/recordings" /></label>
+                <label class="field"><span data-i18n="db_path">SQLite Database Path</span><input id="adm-srv-dbpath" class="field-input" placeholder="./data/openairwave.db" /></label>
+                <label class="field"><span data-i18n="max_disk_mb">Max Recordings Disk Quota (MB, 0=∞)</span><input id="adm-srv-maxdisk" class="field-input" type="number" min="0" max="10000000" /></label>
+                <label class="field"><span data-i18n="max_hist_days">Text History Retention (Days, 0=∞)</span><input id="adm-srv-maxdays" class="field-input" type="number" min="0" max="3650" /></label>
+              </div>
+            </div>
+
+            <div class="cfg-card">
+              <div class="cfg-card-title">Audio Storage Compression (ffmpeg)</div>
+              <div class="grid-2">
+                <label class="field"><span>Compression Mode</span>
+                  <select id="adm-srv-cmp-mode" class="field-input">
+                    <option value="off">Disabled (Raw WAV)</option>
+                    <option value="realtime">Inline / Realtime (Encode in RAM, zero WAV on SSD)</option>
+                    <option value="night">Nighttime Schedule (Low-load batch compression)</option>
+                  </select>
+                </label>
+                <label class="field"><span>Target Codec</span>
+                  <select id="adm-srv-cmp-codec" class="field-input">
+                    <option value="opus">Opus (.ogg, 32 kbps · ~11× smaller)</option>
+                    <option value="aac">AAC-LC (.m4a, 48 kbps · ~7× smaller)</option>
+                    <option value="flac">FLAC (.flac, Lossless · ~2× smaller)</option>
+                  </select>
+                </label>
+              </div>
+              <div id="adm-srv-cmp-night-opts" class="grid-2" style="margin-top:8px">
+                <label class="field"><span>Start Hour (Local 0–23)</span><input id="adm-srv-cmp-start" class="field-input" type="number" min="0" max="23" value="2" /></label>
+                <label class="field"><span>End Hour (Local 0–23)</span><input id="adm-srv-cmp-end" class="field-input" type="number" min="0" max="23" value="6" /></label>
+                <label class="field"><span>Min WAV Age Before Compress (Hours)</span><input id="adm-srv-cmp-age" class="field-input" type="number" min="1" max="720" value="6" /></label>
+              </div>
+            </div>
+
+            <div class="cfg-card">
+              <div class="cfg-card-title" data-i18n="card_dsp_profile">DSP Engine &amp; Startup Profile</div>
+              <div class="grid-2">
+                <label class="field"><span data-i18n="dsp_backend">DSP Backend</span>
+                  <select id="adm-dsp-backend" class="field-input">
+                    <option value="auto" data-i18n="opt_auto_vk">auto (prefer Vulkan)</option>
+                    <option value="vulkan">vulkan (GPU)</option>
+                    <option value="cpu">cpu (SIMD / Portable)</option>
+                  </select>
+                </label>
+                <label class="field"><span data-i18n="wf_fps">Waterfall FPS</span><input id="adm-dsp-fps" class="field-input" type="number" min="5" max="60" /></label>
+                <label class="field"><span data-i18n="audio_sr">Audio Sample Rate (Hz)</span><input id="adm-dsp-sr" class="field-input" type="number" /></label>
+                <label class="field"><span data-i18n="def_device">Default Startup SDR Profile</span>
+                  <select id="adm-srv-defdev" class="field-input"></select>
+                </label>
+                <label class="field"><span data-i18n="def_channel">Default Startup Channel</span>
+                  <select id="adm-srv-defch" class="field-input"></select>
+                </label>
+                <label class="field"><span data-i18n="def_colormap">Default Waterfall Colormap</span>
+                  <select id="adm-srv-defcmap" class="field-input">
+                    <option value="openwebrx">OpenWebRX</option>
+                    <option value="blackgold">Black-Gold</option>
+                    <option value="inferno">Inferno</option>
+                    <option value="thermal">Thermal</option>
+                    <option value="mono">Mono</option>
+                  </select>
+                </label>
+                <label class="field"><span data-i18n="def_tab">Default Feed Tab</span>
+                  <select id="adm-srv-deftab" class="field-input">
+                    <option value="timeline" data-i18n="tab_timeline">Multi-Track</option>
+                    <option value="flights" data-i18n="tab_flights">Flights</option>
+                    <option value="transcripts" data-i18n="tab_atc">ATC Transcripts</option>
+                    <option value="recordings" data-i18n="tab_rec">Recordings</option>
+                    <option value="aviation" data-i18n="tab_av">ACARS / VDL2</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div class="action-row">
+              <button id="btn-save-srv" class="btn-listen" data-i18n="save_global">Save Global Settings</button>
+              <span id="adm-srv-msg" class="mono-dim"></span>
+            </div>
+          </div>
+
+          <!-- Section 2: Multi-SDR Devices -->
+          <div id="sec-sdr" class="cfg-sec">
+            <div class="sec-head">
+              <h4 data-i18n="sec_sdr_title">SDR Hardware &amp; External Frequency Shifter</h4>
+              <div style="display:flex;gap:6px">
+                <button id="btn-new-dev" class="mini-pill" type="button">+ <span data-i18n="btn_new">New</span></button>
+                <button id="btn-probe-sdr" class="mini-pill" type="button"><span data-i18n="probe_usb">Probe USB SDRs</span></button>
+              </div>
+            </div>
+            <pre id="probe-output" class="probe-pre hidden"></pre>
+            <div id="adm-dev-list" class="item-list"></div>
+            <div class="cfg-card">
+              <div class="grid-2">
+                <label class="field"><span data-i18n="dev_id">Device ID</span><input id="adm-dev-id" class="field-input" placeholder="rx888-1" /></label>
+                <label class="field"><span data-i18n="dev_name">Display Name</span><input id="adm-dev-name" class="field-input" placeholder="RX888 Receiver" /></label>
+                <label class="field"><span data-i18n="dev_driver">Driver</span>
+                  <select id="adm-dev-driver" class="field-input">
+                    <option value="uhd">uhd (USRP B210)</option>
+                    <option value="plutosdr">plutosdr (ADALM-Pluto)</option>
+                    <option value="rtlsdr">rtlsdr (RTL-SDR)</option>
+                    <option value="SDDC">SDDC (RX888)</option>
+                    <option value="hackrf">hackrf (HackRF One)</option>
+                    <option value="airspy">airspy (Airspy)</option>
+                    <option value="lime">lime (LimeSDR)</option>
+                    <option value="bladerf">bladerf (bladeRF)</option>
+                    <option value="oaw-link">oaw-link (Remote Edge Node)</option>
+                    <option value="synthetic" data-i18n="opt_synthetic">synthetic (offline demo)</option>
+                  </select>
+                </label>
+                <label class="field"><span data-i18n="dev_args">SoapySDR Args (serial=... for multi-RTL)</span><input id="adm-dev-args" class="field-input" placeholder="driver=rtlsdr,serial=00000001" /></label>
+                <label class="field"><span data-i18n="center_freq">Center Freq (MHz)</span><input id="adm-dev-freq" class="field-input" inputmode="decimal" /></label>
+                <label class="field"><span data-i18n="sample_rate">Sample Rate (MSPS)</span><input id="adm-dev-sr" class="field-input" inputmode="decimal" /></label>
+                <label class="field"><span data-i18n="lo_offset">Shifter LO Offset (MHz)</span><input id="adm-dev-offset" class="field-input" inputmode="decimal" value="0" /></label>
+                <label class="field"><span data-i18n="gain_db">Gain (dB)</span><input id="adm-dev-gain" class="field-input" inputmode="decimal" value="45" /></label>
+                <label class="field"><span data-i18n="dev_antenna">Antenna Port (optional)</span><input id="adm-dev-ant" class="field-input" placeholder="RX2" /></label>
+                <label class="field"><span data-i18n="dev_ppm">Oscillator PPM Correction</span><input id="adm-dev-ppm" class="field-input" inputmode="decimal" value="0" /></label>
+                <label class="field">
+                  <span data-i18n="dev_div_parent">Diversity Companion For (Multi-SDR Blind-Spot Voting, requires restart)</span>
+                  <select id="adm-dev-div-parent" class="field-input"></select>
+                </label>
+                <label class="field">
+                  <span data-i18n="dev_div_delay">Diversity Delay Compensation (ms, +ms=slower / -ms=faster)</span>
+                  <input id="adm-dev-div-delay" class="field-input" type="number" min="-500" max="500" step="5" value="0" />
+                </label>
+              </div>
+              <div class="chk-group">
+                <label class="chk-line"><input id="adm-dev-enabled" type="checkbox" checked /><span data-i18n="dev_enabled">Enabled</span></label>
+                <label class="chk-line"><input id="adm-dev-agc" type="checkbox" /><span data-i18n="dev_agc">Hardware AGC</span></label>
+                <label class="chk-line"><input id="adm-dev-invert" type="checkbox" /><span data-i18n="dev_invert">Invert Spectrum (High-Side LO)</span></label>
+                <label class="chk-line"><input id="adm-dev-autoscan" type="checkbox" checked /><span data-i18n="dev_autoscan">Wideband Auto-Discovery</span></label>
+              </div>
+            </div>
+            <div class="action-row">
+              <button id="btn-save-dev" class="btn-listen" data-i18n="save_dev">Save / Update Device</button>
+              <span id="adm-dev-msg" class="mono-dim"></span>
+            </div>
+          </div>
+
+          <!-- Section 3: Pinned Channels -->
+          <div id="sec-channels" class="cfg-sec">
+            <div class="sec-head">
+              <h4 data-i18n="sec_ch_title">Pinned Channels &amp; RTMP / TCP Streaming</h4>
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+                <button id="btn-adm-ch-sort-freq" class="mini-pill" type="button" title="Sort &amp; save channels by frequency">⇅ Freq</button>
+                <button id="btn-adm-ch-sort-name" class="mini-pill" type="button" title="Sort &amp; save channels by name">⇅ Name</button>
+                <button id="btn-new-ch" class="mini-pill" type="button">+ <span data-i18n="btn_new">New</span></button>
+              </div>
+            </div>
+            <div id="adm-ch-list" class="item-list"></div>
+            <div class="cfg-card">
+              <div class="grid-2">
+                <label class="field"><span data-i18n="ch_dev">Device</span><select id="adm-ch-dev" class="field-input"></select></label>
+                <label class="field"><span data-i18n="ch_name">Channel Name</span><input id="adm-ch-name" class="field-input" data-i18n-placeholder="ch_name_ph" placeholder="e.g. Tower" /></label>
+                <label class="field"><span data-i18n="ch_freq">Frequency (MHz)</span><input id="adm-ch-freq" class="field-input" inputmode="decimal" placeholder="119.325" /></label>
+                <label class="field"><span data-i18n="ch_mode">Mode</span>
+                  <select id="adm-ch-mode" class="field-input">
+                    <option value="am">AM</option><option value="nfm">NFM</option><option value="wfm">WFM</option>
+                    <option value="usb">USB</option><option value="lsb">LSB</option>
+                    <option value="acars">ACARS</option><option value="vdl2">VDL2</option>
+                  </select>
+                </label>
+                <label class="field"><span data-i18n="ch_bw">Bandwidth (Hz, optional)</span><input id="adm-ch-bw" class="field-input" type="number" placeholder="10000" /></label>
+                <label class="field"><span data-i18n="ch_sql">Squelch (+SNR Auto / -dBFS Manual)</span><input id="adm-ch-sql" class="field-input" inputmode="decimal" value="6.0" /></label>
+                <label class="field"><span data-i18n="ch_rtmp">RTMP Push URL (optional)</span><input id="adm-ch-rtmp" class="field-input" placeholder="rtmp://host/live/ch" /></label>
+                <label class="field"><span data-i18n="ch_tcp">TCP Stream Bind (optional)</span><input id="adm-ch-tcp" class="field-input" placeholder="0.0.0.0:9101" /></label>
+              </div>
+              <label class="field" style="margin-top:8px"><span>Channel STT Hotword Prompt (optional, overrides global default)</span><textarea id="adm-ch-prompt" class="field-input" rows="2" placeholder="Leave blank to inherit global STT Domain Vocabulary Prompt"></textarea></label>
+              <div class="chk-group">
+                <label class="chk-line"><input id="adm-ch-rec" type="checkbox" checked /><span data-i18n="ch_rec">Squelch Recording</span></label>
+                <label class="chk-line"><input id="adm-ch-stt" type="checkbox" checked /><span data-i18n="ch_stt">ATC Transcription</span></label>
+              </div>
+            </div>
+            <div class="action-row">
+              <button id="btn-add-ch" class="btn-listen" data-i18n="save_ch">Save Channel</button>
+              <span id="adm-ch-msg" class="mono-dim"></span>
+            </div>
+          </div>
+
+          <!-- Section 4: STT Engine & Dataset -->
+          <div id="sec-stt" class="cfg-sec">
+            <div class="sec-head">
+              <h4 data-i18n="sec_stt_title">Speech-to-Text (STT) Engine</h4>
+              <span class="cfg-pill live" data-i18n="cfg_hot_reload">Live Hot-Reload</span>
+            </div>
+            <div class="cfg-card">
+              <div class="chk-group">
+                <button type="button" class="mini-pill" id="preset-local-stt" data-i18n="preset_local_stt">Local Whisper (127.0.0.1:8090)</button>
+                <button type="button" class="mini-pill" id="preset-openai-stt" data-i18n="preset_openai_stt">OpenAI Whisper API</button>
+              </div>
+              <label class="chk-line"><input id="adm-stt-enabled" type="checkbox" /><span data-i18n="stt_enable">Enable Speech-to-Text</span></label>
+              <label class="field"><span data-i18n="stt_endpoint">API Endpoint (OpenAI-compatible)</span><input id="adm-stt-endpoint" class="field-input" /></label>
+              <div class="grid-2">
+                <label class="field"><span data-i18n="stt_model">Model Name</span><input id="adm-stt-model" class="field-input" /></label>
+                <label class="field"><span data-i18n="stt_key">API Key (optional)</span><input id="adm-stt-key" class="field-input" type="password" /></label>
+              </div>
+              <label class="field"><span data-i18n="stt_prompt">Domain Vocabulary Prompt</span><textarea id="adm-stt-prompt" class="field-input" rows="3"></textarea></label>
+            </div>
+            <div class="action-row">
+              <button id="btn-save-stt" class="btn-listen" data-i18n="save_stt">Save &amp; Apply Live</button>
+              <span id="adm-stt-msg" class="mono-dim"></span>
+            </div>
+
+            <div class="sec-head" style="margin-top:16px">
+              <h4>LLM ATC Callsign Decoder &amp; Refinement</h4>
+              <span class="cfg-pill live" data-i18n="cfg_hot_reload">Live Hot-Reload</span>
+            </div>
+            <div class="cfg-card">
+              <label class="chk-line"><input id="adm-llm-enabled" type="checkbox" /><span>Enable LLM Callsign Extraction &amp; Transcript Cleanup</span></label>
+              <label class="field"><span>Chat Completions Endpoint (OpenAI-compatible)</span><input id="adm-llm-endpoint" class="field-input" placeholder="http://127.0.0.1:8091/v1/chat/completions" /></label>
+              <div class="grid-2">
+                <label class="field"><span>Model Name</span><input id="adm-llm-model" class="field-input" placeholder="e.g. qwen3.6-35b-a3b / deepseek-chat" /></label>
+                <label class="field"><span>API Key (optional for local llama.cpp/vLLM)</span><input id="adm-llm-key" class="field-input" type="password" /></label>
+                <label class="field"><span>Timeout (seconds)</span><input id="adm-llm-timeout" class="field-input" type="number" min="4" max="120" value="15" /></label>
+              </div>
+              <label class="field" style="margin-top:8px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                  <span>System Prompt <span id="adm-llm-prompt-badge" class="mono-dim" style="font-size:11px;margin-left:6px"></span></span>
+                  <button id="btn-llm-prompt-reset" type="button" class="mini-pill" title="Restore built-in default ATC system prompt">Reset Default</button>
+                </div>
+                <textarea id="adm-llm-prompt" class="field-input" rows="8" style="font-family:var(--mono);font-size:11.5px;line-height:1.45"></textarea>
+              </label>
+            </div>
+            <div class="action-row">
+              <button id="btn-save-llm" class="btn-listen">Save LLM &amp; Apply Live</button>
+              <span id="adm-llm-msg" class="mono-dim"></span>
+            </div>
+          </div>
+
+          <!-- Section 5: ADS-B & Polar Radar -->
+          <div id="sec-adsb" class="cfg-sec">
+            <div class="sec-head">
+              <h4>ADS-B Feed &amp; Polar Radar Station</h4>
+              <span class="cfg-pill live" data-i18n="cfg_hot_reload">Live Hot-Reload</span>
+            </div>
+            <div class="cfg-card">
+              <div class="cfg-card-title">1090 MHz dump1090 / readsb / tar1090 Feed</div>
+              <label class="chk-line"><input id="adm-adsb-enabled" type="checkbox" /><span>Enable Live ADS-B Polling (Flights Board, LLM Context &amp; Radar Scope)</span></label>
+              <div class="grid-2">
+                <label class="field"><span>aircraft.json URL(s) (comma-separated to merge multiple receivers)</span><input id="adm-adsb-url" class="field-input" placeholder="http://127.0.0.1:8088/aircraft.json, http://192.168.1.20:8088/aircraft.json" /></label>
+                <label class="field"><span>Poll Interval (seconds)</span><input id="adm-adsb-poll" class="field-input" type="number" min="1" max="30" value="2" /></label>
+                <label class="field"><span>Station Latitude (deg, for Radar Center)</span><input id="adm-adsb-lat" class="field-input" inputmode="decimal" placeholder="e.g. 40.6413" /></label>
+                <label class="field"><span>Station Longitude (deg, for Radar Center)</span><input id="adm-adsb-lon" class="field-input" inputmode="decimal" placeholder="e.g. -73.7781" /></label>
+              </div>
+              <label class="chk-line" style="margin-top:8px"><input id="adm-adsb-log-enabled" type="checkbox" /><span>Enable Daily ADS-B Track Log (<code>data/adsb/YYYY-MM-DD.jsonl</code>, compact JSONL)</span></label>
+              <div class="grid-2">
+                <label class="field"><span>Log Interval (seconds)</span><input id="adm-adsb-log-interval" class="field-input" type="number" min="1" max="60" value="5" /></label>
+                <label class="field"><span>Daily Size Cap (MB, max 1024)</span><input id="adm-adsb-log-maxmb" class="field-input" type="number" min="10" max="1024" value="512" /></label>
+              </div>
+            </div>
+            <div class="cfg-card" style="margin-top:10px;background:rgba(15,23,42,0.45)">
+              <div class="cfg-card-title">Recommended Production Setup (systemd + RAM tmpfs)</div>
+              <p class="mono-dim" style="font-size:11.5px;line-height:1.55;margin:0 0 8px">
+                Run <code>dump1090-fa</code> (or <code>readsb</code>) as a <code>systemd</code> service writing to <code>/run/openairwave-adsb</code> (RAM tmpfs, zero SSD wear) and serve it locally on <code>127.0.0.1:8088</code>. Ready-to-use unit files are in <code>deploy/systemd/</code> and documented in <code>docs/adsb-setup.md</code>:
+              </p>
+              <pre class="mono-dim" style="font-size:11px;margin:0;padding:8px 10px;border-radius:6px;background:rgba(2,6,23,0.65);overflow-x:auto;color:#cbd5e1">sudo cp deploy/systemd/openairwave-adsb*.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now openairwave-adsb openairwave-adsb-http</pre>
+            </div>
+            <div class="action-row">
+              <button id="btn-save-adsb" class="btn-listen">Save ADS-B &amp; Apply Live</button>
+              <span id="adm-adsb-msg" class="mono-dim"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Inline Transcript & Flight Edit Modal (Logged-in Admin) -->
+  <div id="edit-tr-modal" class="modal hidden">
+    <div class="modal-backdrop" id="edit-tr-backdrop"></div>
+    <div class="modal-card edit-tr-card">
+      <div class="modal-head">
+        <div>
+          <strong id="edit-tr-title" data-i18n="edit_tr_title">Edit Transcript &amp; Flight</strong>
+          <div id="edit-tr-meta" class="mono-dim" style="font-size:11px;margin-top:2px"></div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button id="edit-tr-play" class="btn-clip hidden" type="button">▶ <span data-i18n="edit_tr_play">Play Audio</span></button>
+          <button id="edit-tr-close" class="icon-btn" type="button">✕</button>
+        </div>
+      </div>
+      <div class="edit-tr-body">
+        <label class="field">
+          <span><span data-i18n="edit_tr_flight_lbl">Flight Callsign(s)</span> <span class="mono-dim" data-i18n="edit_tr_flight_hint">(comma-separated ICAO, leave empty to clear)</span></span>
+          <input id="edit-tr-flight" class="field-input" placeholder="e.g. UAL0179" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span data-i18n="edit_tr_text_lbl">ATC Transcript Text</span>
+          <textarea id="edit-tr-text" class="field-input" rows="4" data-i18n-placeholder="edit_tr_text_ph" placeholder="Enter corrected ATC transcript..."></textarea>
+        </label>
+        <label class="chk-line">
+          <input id="edit-tr-bm" type="checkbox" checked />
+          <span>★ <span data-i18n="edit_tr_bm">Bookmark as verified ground-truth (kept for dataset export)</span></span>
+        </label>
+        <div class="action-row" style="justify-content:space-between;margin-top:6px">
+          <span id="edit-tr-msg" class="mono-dim"></span>
+          <div style="display:flex;gap:8px">
+            <button id="edit-tr-cancel" class="mini-pill" type="button" data-i18n="edit_tr_cancel">Cancel</button>
+            <button id="edit-tr-save" class="btn-listen" type="button" data-i18n="edit_tr_save">Save Changes</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/vendor/leaflet.js"></script>
+  <script src="/i18n.js?v=20261226j"></script>
+  <script src="/app.js?v=20261226j"></script>
+</body>
+</html>

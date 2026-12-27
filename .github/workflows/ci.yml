@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install SoapySDR development headers
+        run: sudo apt-get update && sudo apt-get install -y libsoapysdr-dev pkg-config
+      - name: Run unit & integration tests
+        run: cargo test --workspace
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Verify WebUI JavaScript syntax & i18n keys
+        run: |
+          node --check web/i18n.js
+          node --check web/app.js
+          node -e '
+            global.window = {}; global.localStorage = { getItem: () => null, setItem: () => {} };
+            global.navigator = { language: "en" };
+            require("./web/i18n.js");
+            const langs = Object.keys(window.OAW_I18N);
+            const base = Object.keys(window.OAW_I18N.en).sort().join(",");
+            for (const l of langs) {
+              const cur = Object.keys(window.OAW_I18N[l]).sort().join(",");
+              if (cur !== base) { console.error("i18n key mismatch:", l); process.exit(1); }
+            }
+            console.log("i18n OK:", langs.join("/"), Object.keys(window.OAW_I18N.en).length, "keys");
+          '

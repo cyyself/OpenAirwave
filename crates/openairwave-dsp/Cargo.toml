@@ -1,0 +1,14 @@
+[package]
+name = "openairwave-dsp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+num-complex.workspace = true
+openairwave-core.workspace = true
+pollster.workspace = true
+rustfft.workspace = true
+tracing.workspace = true
+wgpu.workspace = true

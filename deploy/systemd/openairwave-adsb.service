@@ -1,0 +1,24 @@
+[Unit]
+Description=OpenAirwave 1090 MHz ADS-B Receiver (dump1090-fa)
+After=network.target
+
+[Service]
+Type=simple
+# Change to your non-root user (must have access to the RTL-SDR USB device, e.g. plugdev group)
+User=openairwave
+SupplementaryGroups=plugdev
+RuntimeDirectory=openairwave-adsb
+RuntimeDirectoryMode=0755
+# Tip: If you have multiple RTL-SDR dongles, add `--device <serial_or_index>` (e.g. `--device 00001090`)
+ExecStart=/usr/bin/dump1090-fa \
+  --device-type rtlsdr \
+  --gain -10 \
+  --fix \
+  --write-json /run/openairwave-adsb \
+  --write-json-every 2 \
+  --quiet
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=OpenAirwave ADS-B Local JSON HTTP Server (aircraft.json)
+After=openairwave-adsb.service
+Requires=openairwave-adsb.service
+
+[Service]
+Type=simple
+User=openairwave
+ExecStart=/usr/bin/python3 -m http.server 8088 --bind 127.0.0.1 -d /run/openairwave-adsb
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

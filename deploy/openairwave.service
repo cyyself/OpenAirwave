@@ -1,0 +1,22 @@
+[Unit]
+Description=OpenAirwave Wideband GPU WebSDR & Aviation ATC Platform
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=openairwave
+Group=openairwave
+WorkingDirectory=/opt/openairwave
+ExecStart=/opt/openairwave/openairwave /opt/openairwave/config/openairwave.toml
+Restart=on-failure
+RestartSec=5
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+# Optional: set a fixed admin password via environment instead of TOML
+# Environment=OPENAIRWAVE_ADMIN_PASSWORD=change-me
+# Enable Vulkan RADV / GPU & USB SDR access
+SupplementaryGroups=video render plugdev
+
+[Install]
+WantedBy=multi-user.target
