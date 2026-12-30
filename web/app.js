@@ -61,9 +61,23 @@ const state = {
   recLoadingMore: false,
   recReachedEnd: false,
   recReqSeq: 0,
+  recTotal: null,
   trOldestTs: null,
   trLoadingMore: false,
   trReachedEnd: false,
+  trReqSeq: 0,
+  trTotal: null,
+  avOldestTs: null,
+  avLoadingMore: false,
+  avReachedEnd: false,
+  avReqSeq: 0,
+  avTotal: null,
+  fltDbMode: false,
+  fltDbOffset: 0,
+  fltDbTotal: 0,
+  fltDbLoading: false,
+  fltDbReachedEnd: false,
+  fltDbReqSeq: 0,
   tlWindowSecs: 300,
   tlExtraPastSecs: 0,
   tlLoadingMore: false,
@@ -1130,24 +1144,29 @@ function renderChannelList() {
 }
 
 function syncRecChannelFilterOptions() {
-  const sel = document.getElementById("rec-ch-filter");
-  if (!sel) return;
-  const cur = sel.value || "all";
   const sorted = [...state.channels].sort((a, b) => a.freq_hz - b.freq_hz || a.name.localeCompare(b.name));
   const sig = sorted.map((c) => `${c.id}:${c.freq_hz}:${c.name}`).join("|");
-  if (sel.dataset.sig === sig) return;
-  sel.dataset.sig = sig;
-  sel.innerHTML = `<option value="all">All Frequencies</option><option value="auto">Auto-Discovered Only</option>`;
-  for (const c of sorted) {
-    const o = document.createElement("option");
-    o.value = c.id;
-    o.textContent = `${(c.freq_hz / 1e6).toFixed(3)} MHz · ${c.name}`;
-    sel.appendChild(o);
-  }
-  sel.value = cur;
-  if (sel.value !== cur) {
-    sel.value = "all";
-    reloadRecordingsByFilter();
+  for (const [id, allLabel, autoLabel] of [
+    ["rec-ch-filter", "All Frequencies", "Auto-Discovered Only"],
+    ["tr-ch-filter", "All Channels", "Auto-Discovered"],
+  ]) {
+    const sel = document.getElementById(id);
+    if (!sel || sel.dataset.sig === sig) continue;
+    const cur = sel.value || "all";
+    sel.dataset.sig = sig;
+    sel.innerHTML = `<option value="all">${allLabel}</option><option value="auto">${autoLabel}</option>`;
+    for (const c of sorted) {
+      const o = document.createElement("option");
+      o.value = c.id;
+      o.textContent = `${(c.freq_hz / 1e6).toFixed(3)} MHz · ${c.name}`;
+      sel.appendChild(o);
+    }
+    sel.value = cur;
+    if (sel.value !== cur) {
+      sel.value = "all";
+      if (id === "rec-ch-filter") reloadRecordingsByFilter();
+      else reloadTranscriptsByFilter();
+    }
   }
 }
 
@@ -1829,6 +1848,7 @@ function fmtAge(iso) {
 }
 
 function renderFlightBoard(force = false) {
+  if (state.fltDbMode) return;
   const list = document.getElementById("flight-list");
   const cntEl = document.getElementById("cnt-flt");
   const sumEl = document.getElementById("flt-summary");
@@ -1951,19 +1971,154 @@ function renderFlightBoard(force = false) {
   if (fltHost && prevFltTop > 0) fltHost.scrollTop = prevFltTop;
 }
 
+function buildHistoricalFlightCard(item) {
+  const card = document.createElement("div");
+  card.className = "msg-card flt-card";
+  const disp = fmtFlightCode(item.flight);
+  const head = document.createElement("div");
+  head.className = "msg-head";
+  head.innerHTML = `
+    <div class="msg-meta" style="flex:1;flex-wrap:wrap">
+      <span class="flt-badge" data-icao="${escapeHtml(item.flight)}">✈ ${escapeHtml(disp)}</span>
+      <span class="mono-dim">${Number(item.tr_count || 0)} ATC · ${Number(item.av_count || 0)} ACARS/VDL2</span>
+      <span class="mono-dim">${escapeHtml(item.last_channel || "")}</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+      <span class="ts-cell mono-dim" data-ts="${escapeHtml(item.last_ts || "")}">${escapeHtml(fmtTime(item.last_ts))}</span>
+      <button class="btn-clip flt-expand-btn" type="button">Load History</button>
+    </div>
+  `;
+  const preview = document.createElement("div");
+  preview.className = "mono-dim";
+  preview.style.cssText = "font-size:12px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis";
+  preview.textContent = (item.last_text || "").slice(0, 140);
+  const detail = document.createElement("div");
+  detail.className = "flt-log hidden";
+  const btn = head.querySelector(".flt-expand-btn");
+  btn.onclick = async () => {
+    if (!detail.classList.contains("hidden")) {
+      detail.classList.add("hidden");
+      btn.textContent = "Load History";
+      return;
+    }
+    btn.textContent = "Loading...";
+    try {
+      const [trs, avs] = await Promise.all([
+        fetch(`/api/transcripts?flight=${encodeURIComponent(item.flight)}&limit=100`).then((r) => (r.ok ? r.json() : [])),
+        fetch(`/api/aviation?flight=${encodeURIComponent(item.flight)}&limit=60`).then((r) => (r.ok ? r.json() : [])),
+      ]);
+      const combined = [
+        ...trs.map((t) => ({ ts: t.timestamp, ch: t.channel_name, text: t.text, audio: t.audio_url, dur: t.duration_secs })),
+        ...avs.map((a) => ({ ts: a.timestamp, ch: `${a.protocol}${a.label ? " " + a.label : ""}`, text: a.text, audio: null, dur: 0 })),
+      ].sort((a, b) => (b.ts || "").localeCompare(a.ts || ""));
+      detail.innerHTML = "";
+      if (combined.length === 0) {
+        detail.innerHTML = `<div class="mono-dim">No records found.</div>`;
+      } else {
+        for (const row of combined) {
+          const line = document.createElement("div");
+          line.className = "flt-line";
+          line.innerHTML = `<span class="mono-dim">[${escapeHtml(fmtTime(row.ts))} ${escapeHtml(row.ch)}]</span> ${renderDialogueHtml(row.text)}`;
+          if (row.audio) {
+            const pb = document.createElement("button");
+            pb.className = "btn-clip";
+            pb.style.marginLeft = "8px";
+            pb.textContent = `▶ ${(Number(row.dur) || 0).toFixed(1)}s`;
+            pb.onclick = () => window.playRecording(row.audio, `${item.flight} · ${row.ch}`);
+            line.appendChild(pb);
+          }
+          detail.appendChild(line);
+        }
+      }
+      detail.classList.remove("hidden");
+      btn.textContent = `Hide (${combined.length})`;
+    } catch (_) {
+      btn.textContent = "Load History";
+    }
+  };
+  card.append(head, preview, detail);
+  return card;
+}
+
+async function loadFlightDbHistory(reset = false) {
+  if (!state.fltDbMode) return;
+  if (!reset && (state.fltDbLoading || state.fltDbReachedEnd)) return;
+  const seq = reset ? ++state.fltDbReqSeq : state.fltDbReqSeq;
+  state.fltDbLoading = true;
+  if (reset) {
+    state.fltDbOffset = 0;
+    state.fltDbReachedEnd = false;
+  }
+  try {
+    const params = new URLSearchParams({ limit: "80", offset: String(state.fltDbOffset) });
+    const q = (state.fltFilter || "").trim();
+    if (q) params.set("q", q);
+    const res = await fetch(`/api/flights/history?${params.toString()}`);
+    if (seq !== state.fltDbReqSeq || !res.ok) return;
+    const total = parseInt(res.headers.get("X-Total-Count") || "0", 10) || 0;
+    const rows = await res.json();
+    if (seq !== state.fltDbReqSeq) return;
+    state.fltDbTotal = total;
+    const list = document.getElementById("flight-list");
+    if (reset) list.innerHTML = "";
+    if (Array.isArray(rows) && rows.length > 0) {
+      for (const item of rows) list.appendChild(buildHistoricalFlightCard(item));
+      state.fltDbOffset += rows.length;
+      if (rows.length < 80 || state.fltDbOffset >= total) state.fltDbReachedEnd = true;
+    } else {
+      state.fltDbReachedEnd = true;
+      if (reset) list.innerHTML = `<div class="empty-hint">No flights found in database.</div>`;
+    }
+    const sum = document.getElementById("flt-summary");
+    if (sum) sum.textContent = `${state.fltDbOffset.toLocaleString()} / ${total.toLocaleString()} flights in DB`;
+  } catch (_) {}
+  finally {
+    if (seq === state.fltDbReqSeq) state.fltDbLoading = false;
+  }
+}
+
+let _fltDbTimer = 0;
 const fltSearch = document.getElementById("flt-search");
 if (fltSearch) {
   fltSearch.addEventListener("input", (e) => {
     state.fltFilter = e.target.value;
-    renderFlightBoard(true);
+    if (state.fltDbMode) {
+      clearTimeout(_fltDbTimer);
+      _fltDbTimer = setTimeout(() => loadFlightDbHistory(true), 250);
+    } else {
+      renderFlightBoard(true);
+    }
   });
 }
 document.getElementById("btn-flt-active-only")?.addEventListener("click", (e) => {
   e.currentTarget.classList.toggle("active");
+  if (state.fltDbMode) {
+    state.fltDbMode = false;
+    document.getElementById("btn-flt-db-mode")?.classList.remove("active");
+    const sortEl = document.getElementById("flt-sort");
+    if (sortEl) sortEl.disabled = false;
+  }
   renderFlightBoard(true);
 });
+document.getElementById("btn-flt-db-mode")?.addEventListener("click", (e) => {
+  state.fltDbMode = !state.fltDbMode;
+  e.currentTarget.classList.toggle("active", state.fltDbMode);
+  const sortEl = document.getElementById("flt-sort");
+  if (sortEl) sortEl.disabled = state.fltDbMode;
+  if (state.fltDbMode) {
+    document.getElementById("btn-flt-active-only")?.classList.remove("active");
+    loadFlightDbHistory(true);
+  } else {
+    renderFlightBoard(true);
+  }
+});
 document.getElementById("tab-flights")?.addEventListener("scroll", (e) => {
-  if (e.currentTarget.scrollTop <= 12 && state.fltDirty) {
+  const el = e.currentTarget;
+  if (state.fltDbMode) {
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 240) loadFlightDbHistory(false);
+    return;
+  }
+  if (el.scrollTop <= 12 && state.fltDirty) {
     renderFlightBoard(true);
   }
 }, { passive: true });
@@ -2010,7 +2165,9 @@ function buildTranscriptCard(tr) {
   card.className = "msg-card tr-card";
   card.dataset.trId = tr.id;
   card.dataset.trTs = tr.timestamp || "";
-  card.dataset.trSearch = `${tr.flight || ""} ${tr.channel_name || ""} ${tr.text || ""}`.toLowerCase();
+  card.dataset.trCh = tr.channel_id || "";
+  card.dataset.trAuto = (tr.channel_id || "").startsWith("auto-") ? "1" : "0";
+  card.dataset.trSearch = `${tr.flight || ""} ${tr.channel_name || ""} ${tr.channel_id || ""} ${tr.text || ""}`.toLowerCase();
   const ts = fmtTime(tr.timestamp);
   const isAuto = tr.channel_id.startsWith("auto-");
   const head = document.createElement("div");
@@ -2057,11 +2214,17 @@ function buildTranscriptCard(tr) {
 }
 
 function cardMatchesTranscriptFilter(card) {
+  const chVal = document.getElementById("tr-ch-filter")?.value || "all";
   const q = (document.getElementById("tr-search")?.value || "").trim().toLowerCase();
   const starOnly = !!document.getElementById("btn-tr-star-filter")?.classList.contains("active");
-  const okQ = !q || (card.dataset.trSearch || "").includes(q);
+  const okCh =
+    chVal === "all" ||
+    (chVal === "auto" ? card.dataset.trAuto === "1" : card.dataset.trCh === chVal);
+  const terms = q ? q.split(/\s+/).filter(Boolean) : [];
+  const hay = card.dataset.trSearch || "";
+  const okQ = terms.length === 0 || terms.every((t) => hay.includes(t));
   const okStar = !starOnly || state.bookmarks.has(card.dataset.trId);
-  return okQ && okStar;
+  return okCh && okQ && okStar;
 }
 
 function prependTranscript(tr, bulk = false) {
@@ -2080,23 +2243,98 @@ function prependTranscript(tr, bulk = false) {
   if (list.querySelector(`.tr-card[data-tr-id="${CSS.escape(tr.id)}"]`)) return;
   const card = buildTranscriptCard(tr);
   const visible = bulk || cardMatchesTranscriptFilter(card);
-  if (!visible) card.classList.add("hidden");
+  if (!bulk && !visible) return;
   if (visible) list.querySelector(".empty-hint")?.remove();
   state.counts.tr++;
+  if (!bulk && visible && state.trTotal !== null) state.trTotal++;
   const evicted = prependPreservingScroll(list, card, 2000);
   if (evicted > 0) state.counts.tr = Math.max(0, state.counts.tr - evicted);
-  document.getElementById("cnt-tr").textContent = state.counts.tr;
+  document.getElementById("cnt-tr").textContent = (state.trTotal !== null ? state.trTotal : state.counts.tr).toLocaleString();
+  updateDbStatusLabel("tr-db-status", state.counts.tr, state.trTotal, state.trReachedEnd);
+}
+
+function buildTranscriptQueryParams(extra = {}) {
+  const params = new URLSearchParams({ limit: "100", ...extra });
+  const chVal = document.getElementById("tr-ch-filter")?.value || "all";
+  const rangeSecs = parseInt(document.getElementById("tr-range-filter")?.value || "0", 10);
+  const q = (document.getElementById("tr-search")?.value || "").trim();
+  const starOnly = !!document.getElementById("btn-tr-star-filter")?.classList.contains("active");
+  if (chVal !== "all") params.set("channel_id", chVal);
+  if (rangeSecs > 0) params.set("since_secs", String(rangeSecs));
+  if (q) params.set("q", q);
+  if (starOnly) params.set("bookmarked", "true");
+  return params;
+}
+
+function updateDbStatusLabel(elId, loaded, total, reachedEnd) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  if (total === null || total === undefined) {
+    el.textContent = loaded ? `${loaded.toLocaleString()} loaded` : "";
+    return;
+  }
+  el.textContent = `${loaded.toLocaleString()} / ${total.toLocaleString()} in DB${reachedEnd ? " · end" : ""}`;
+}
+
+function readTotalHeader(res, fallback) {
+  if (res && res.headers && res.headers.has("X-Total-Count")) {
+    const v = parseInt(res.headers.get("X-Total-Count"), 10);
+    if (Number.isFinite(v)) return v;
+  }
+  return fallback;
+}
+
+async function reloadTranscriptsByFilter() {
+  const seq = ++state.trReqSeq;
+  state.trLoadingMore = true;
+  try {
+    const params = buildTranscriptQueryParams();
+    const res = await fetch(`/api/transcripts?${params.toString()}`);
+    if (seq !== state.trReqSeq || !res.ok) return;
+    const total = readTotalHeader(res, null);
+    const rows = await res.json();
+    if (seq !== state.trReqSeq) return;
+    state.trTotal = total;
+    state.trOldestTs = null;
+    state.trReachedEnd = false;
+    const list = document.getElementById("transcript-list");
+    list.innerHTML = "";
+    state.counts.tr = 0;
+    if (Array.isArray(rows) && rows.length > 0) {
+      for (const tr of rows) {
+        if (isOlderIso(tr.timestamp, state.trOldestTs)) state.trOldestTs = tr.timestamp;
+        if (isNoise(tr.text)) continue;
+        state.counts.tr++;
+        list.appendChild(buildTranscriptCard(tr));
+      }
+      if (rows.length < 100) state.trReachedEnd = true;
+    } else {
+      state.trReachedEnd = true;
+      list.innerHTML = `<div class="empty-hint">${escapeHtml(window.t("empty_atc"))}</div>`;
+    }
+    document.getElementById("cnt-tr").textContent = (total !== null ? total : state.counts.tr).toLocaleString();
+    updateDbStatusLabel("tr-db-status", state.counts.tr, total, state.trReachedEnd);
+  } catch (_) {}
+  finally {
+    if (seq === state.trReqSeq) state.trLoadingMore = false;
+  }
 }
 
 async function loadMoreTranscripts() {
   if (state.trLoadingMore || state.trReachedEnd || !state.trOldestTs) return;
+  const seq = state.trReqSeq;
   state.trLoadingMore = true;
   try {
-    const res = await fetch(`/api/transcripts?before_ts=${encodeURIComponent(state.trOldestTs)}&limit=100`);
-    if (!res.ok) return;
+    const params = buildTranscriptQueryParams({ before_ts: state.trOldestTs });
+    const res = await fetch(`/api/transcripts?${params.toString()}`);
+    if (seq !== state.trReqSeq || !res.ok) return;
+    const total = readTotalHeader(res, state.trTotal);
     const rows = await res.json();
+    if (seq !== state.trReqSeq) return;
+    state.trTotal = total;
     if (!Array.isArray(rows) || rows.length === 0) {
       state.trReachedEnd = true;
+      updateDbStatusLabel("tr-db-status", state.counts.tr, state.trTotal, true);
       return;
     }
     const list = document.getElementById("transcript-list");
@@ -2111,7 +2349,6 @@ async function loadMoreTranscripts() {
       if (state.counts.tr === 0) list.innerHTML = "";
       state.counts.tr++;
       const card = buildTranscriptCard(tr);
-      if (!cardMatchesTranscriptFilter(card)) card.classList.add("hidden");
       list.appendChild(card);
     }
     if (olderToPrepend.length > 0) {
@@ -2119,11 +2356,12 @@ async function loadMoreTranscripts() {
       state.transcripts.unshift(...olderToPrepend);
       if (state.transcripts.length > 5000) state.transcripts.splice(0, state.transcripts.length - 5000);
     }
-    document.getElementById("cnt-tr").textContent = state.counts.tr;
     if (rows.length < 100) state.trReachedEnd = true;
+    document.getElementById("cnt-tr").textContent = (state.trTotal !== null ? state.trTotal : state.counts.tr).toLocaleString();
+    updateDbStatusLabel("tr-db-status", state.counts.tr, state.trTotal, state.trReachedEnd);
   } catch (_) {}
   finally {
-    state.trLoadingMore = false;
+    if (seq === state.trReqSeq) state.trLoadingMore = false;
   }
 }
 
@@ -2144,10 +2382,16 @@ function applyTranscriptFilter() {
   });
 }
 
-document.getElementById("tr-search")?.addEventListener("input", applyTranscriptFilter);
+let _trSearchTimer = 0;
+document.getElementById("tr-search")?.addEventListener("input", () => {
+  clearTimeout(_trSearchTimer);
+  _trSearchTimer = setTimeout(reloadTranscriptsByFilter, 260);
+});
+document.getElementById("tr-ch-filter")?.addEventListener("change", reloadTranscriptsByFilter);
+document.getElementById("tr-range-filter")?.addEventListener("change", reloadTranscriptsByFilter);
 document.getElementById("btn-tr-star-filter")?.addEventListener("click", (e) => {
   e.currentTarget.classList.toggle("active");
-  applyTranscriptFilter();
+  reloadTranscriptsByFilter();
 });
 
 function buildRecordingCard(rec) {
@@ -2189,20 +2433,22 @@ function cardMatchesRecordingFilter(card) {
   return okCh && okQ;
 }
 
-function prependRecording(rec) {
+function prependRecording(rec, bulk = false) {
   const list = document.getElementById("recording-list");
   if (rec.file_name && list.querySelector(`.rec-card[data-rec-file="${CSS.escape(rec.file_name)}"]`)) return;
   if (isOlderIso(rec.started_at, state.recOldestTs)) {
     state.recOldestTs = rec.started_at;
   }
   const card = buildRecordingCard(rec);
-  const visible = cardMatchesRecordingFilter(card);
-  if (!visible) card.classList.add("hidden");
+  const visible = bulk || cardMatchesRecordingFilter(card);
+  if (!bulk && !visible) return;
   if (visible) list.querySelector(".empty-hint")?.remove();
   state.counts.rec++;
+  if (!bulk && visible && state.recTotal !== null) state.recTotal++;
   const evicted = prependPreservingScroll(list, card, 2000);
   if (evicted > 0) state.counts.rec = Math.max(0, state.counts.rec - evicted);
-  document.getElementById("cnt-rec").textContent = state.counts.rec;
+  document.getElementById("cnt-rec").textContent = (state.recTotal !== null ? state.recTotal : state.counts.rec).toLocaleString();
+  updateDbStatusLabel("rec-db-status", state.counts.rec, state.recTotal, state.recReachedEnd);
 }
 
 function applyRecordingFilter() {
@@ -2211,17 +2457,28 @@ function applyRecordingFilter() {
   });
 }
 
+function buildRecordingQueryParams(extra = {}) {
+  const params = new URLSearchParams({ limit: "100", ...extra });
+  const chVal = document.getElementById("rec-ch-filter")?.value || "all";
+  const rangeSecs = parseInt(document.getElementById("rec-range-filter")?.value || "0", 10);
+  const q = (document.getElementById("rec-search")?.value || "").trim();
+  if (chVal !== "all") params.set("channel_id", chVal);
+  if (rangeSecs > 0) params.set("since_secs", String(rangeSecs));
+  if (q) params.set("q", q);
+  return params;
+}
+
 async function reloadRecordingsByFilter() {
   const seq = ++state.recReqSeq;
-  const chVal = document.getElementById("rec-ch-filter")?.value || "all";
   state.recLoadingMore = true;
   try {
-    const params = new URLSearchParams({ limit: "100" });
-    if (chVal !== "all") params.set("channel_id", chVal);
+    const params = buildRecordingQueryParams();
     const res = await fetch(`/api/recordings?${params.toString()}`);
     if (seq !== state.recReqSeq || !res.ok) return;
+    const total = readTotalHeader(res, null);
     const rows = await res.json();
     if (seq !== state.recReqSeq) return;
+    state.recTotal = total;
     state.recOldestTs = null;
     state.recReachedEnd = false;
     const list = document.getElementById("recording-list");
@@ -2233,16 +2490,15 @@ async function reloadRecordingsByFilter() {
           state.recOldestTs = rec.started_at;
         }
         state.counts.rec++;
-        const card = buildRecordingCard(rec);
-        if (!cardMatchesRecordingFilter(card)) card.classList.add("hidden");
-        list.appendChild(card);
+        list.appendChild(buildRecordingCard(rec));
       }
       if (rows.length < 100) state.recReachedEnd = true;
     } else {
       state.recReachedEnd = true;
       list.innerHTML = `<div class="empty-hint">${escapeHtml(window.t("empty_rec"))}</div>`;
     }
-    document.getElementById("cnt-rec").textContent = state.counts.rec;
+    document.getElementById("cnt-rec").textContent = (total !== null ? total : state.counts.rec).toLocaleString();
+    updateDbStatusLabel("rec-db-status", state.counts.rec, total, state.recReachedEnd);
   } catch (_) {}
   finally {
     if (seq === state.recReqSeq) state.recLoadingMore = false;
@@ -2254,15 +2510,16 @@ async function loadMoreRecordings() {
   const seq = state.recReqSeq;
   state.recLoadingMore = true;
   try {
-    const chVal = document.getElementById("rec-ch-filter")?.value || "all";
-    const params = new URLSearchParams({ limit: "100", before_ts: state.recOldestTs });
-    if (chVal !== "all") params.set("channel_id", chVal);
+    const params = buildRecordingQueryParams({ before_ts: state.recOldestTs });
     const res = await fetch(`/api/recordings?${params.toString()}`);
     if (seq !== state.recReqSeq || !res.ok) return;
+    const total = readTotalHeader(res, state.recTotal);
     const rows = await res.json();
     if (seq !== state.recReqSeq) return;
+    state.recTotal = total;
     if (!Array.isArray(rows) || rows.length === 0) {
       state.recReachedEnd = true;
+      updateDbStatusLabel("rec-db-status", state.counts.rec, state.recTotal, true);
       return;
     }
     const list = document.getElementById("recording-list");
@@ -2273,20 +2530,24 @@ async function loadMoreRecordings() {
       if (rec.file_name && list.querySelector(`.rec-card[data-rec-file="${CSS.escape(rec.file_name)}"]`)) continue;
       if (state.counts.rec === 0) list.innerHTML = "";
       state.counts.rec++;
-      const card = buildRecordingCard(rec);
-      if (!cardMatchesRecordingFilter(card)) card.classList.add("hidden");
-      list.appendChild(card);
+      list.appendChild(buildRecordingCard(rec));
     }
-    document.getElementById("cnt-rec").textContent = state.counts.rec;
     if (rows.length < 100) state.recReachedEnd = true;
+    document.getElementById("cnt-rec").textContent = (state.recTotal !== null ? state.recTotal : state.counts.rec).toLocaleString();
+    updateDbStatusLabel("rec-db-status", state.counts.rec, state.recTotal, state.recReachedEnd);
   } catch (_) {}
   finally {
     if (seq === state.recReqSeq) state.recLoadingMore = false;
   }
 }
 
+let _recSearchTimer = 0;
 document.getElementById("rec-ch-filter")?.addEventListener("change", reloadRecordingsByFilter);
-document.getElementById("rec-search")?.addEventListener("input", applyRecordingFilter);
+document.getElementById("rec-range-filter")?.addEventListener("change", reloadRecordingsByFilter);
+document.getElementById("rec-search")?.addEventListener("input", () => {
+  clearTimeout(_recSearchTimer);
+  _recSearchTimer = setTimeout(reloadRecordingsByFilter, 260);
+});
 document.getElementById("tab-recordings")?.addEventListener("scroll", (e) => {
   const el = e.currentTarget;
   if (el.scrollTop + el.clientHeight >= el.scrollHeight - 220) {
@@ -2554,10 +2815,11 @@ function buildAviationCard(msg, preParsed = null) {
   const parsed = preParsed || parseAviationPayload(msg);
   const effFlight = msg.flight || parsed.extractedFlight || "";
   card.className = `msg-card av-card proto-${protoLow}` + (parsed.isAck ? " av-ack-card" : "");
+  card.dataset.avId = msg.id || "";
   card.dataset.proto = msg.protocol || "ACARS";
   card.dataset.cat = parsed.cat || "other";
   card.dataset.ack = parsed.isAck ? "1" : "0";
-  card.dataset.search = `${effFlight} ${msg.tail || ""} ${msg.label || ""} ${parsed.labelDesc} ${parsed.cmd} ${parsed.summary} ${parsed.payload}`.toLowerCase();
+  card.dataset.search = `${effFlight} ${msg.tail || ""} ${msg.label || ""} ${(msg.freq_hz / 1e6).toFixed(3)} ${msg.channel_id || ""} ${parsed.labelDesc} ${parsed.cmd} ${parsed.summary} ${parsed.payload} ${msg.text || ""}`.toLowerCase();
 
   const ts = fmtTime(msg.timestamp);
   const fltDisplay = effFlight ? fmtFlightCode(effFlight) : "";
@@ -2618,7 +2880,8 @@ function buildAviationCard(msg, preParsed = null) {
       if (inp) {
         inp.value = f;
         state.fltFilter = f.toLowerCase();
-        renderFlightBoard();
+        if (state.fltDbMode) loadFlightDbHistory(true);
+        else renderFlightBoard(true);
       }
       document.querySelector('.feed-tab[data-tab="flights"]')?.click();
     };
@@ -2639,8 +2902,11 @@ function cardMatchesAviationFilter(el) {
   const q = (document.getElementById("av-search")?.value || "").trim().toLowerCase();
   const okProto = proto === "all" || el.dataset.proto === proto;
   const okCat = cat === "all" || el.dataset.cat === cat;
-  const okAck = !hideAck || el.dataset.ack !== "1";
-  const okQ = !q || (el.dataset.search || "").includes(q);
+  // When user is actively searching full text, don't hide matched ACK/link frames
+  const okAck = !hideAck || !!q || el.dataset.ack !== "1";
+  const terms = q ? q.split(/\s+/).filter(Boolean) : [];
+  const hay = el.dataset.search || "";
+  const okQ = terms.length === 0 || terms.every((t) => hay.includes(t));
   return okProto && okCat && okAck && okQ;
 }
 
@@ -2653,11 +2919,102 @@ function applyAviationFilter() {
   }
 }
 
+function buildAviationQueryParams(extra = {}) {
+  const params = new URLSearchParams({ limit: "150", ...extra });
+  const proto = document.querySelector(".av-proto-btn.active")?.dataset.proto || "all";
+  const rangeSecs = parseInt(document.getElementById("av-range-filter")?.value || "0", 10);
+  const q = (document.getElementById("av-search")?.value || "").trim();
+  if (proto !== "all") params.set("protocol", proto);
+  if (rangeSecs > 0) params.set("since_secs", String(rangeSecs));
+  if (q) params.set("q", q);
+  return params;
+}
+
+async function reloadAviationByFilter() {
+  const seq = ++state.avReqSeq;
+  state.avLoadingMore = true;
+  try {
+    const params = buildAviationQueryParams();
+    const res = await fetch(`/api/aviation?${params.toString()}`);
+    if (seq !== state.avReqSeq || !res.ok) return;
+    const total = readTotalHeader(res, null);
+    const rows = await res.json();
+    if (seq !== state.avReqSeq) return;
+    state.avTotal = total;
+    state.avOldestTs = null;
+    state.avReachedEnd = false;
+    const list = document.getElementById("aviation-list");
+    list.innerHTML = "";
+    state.counts.av = 0;
+    if (Array.isArray(rows) && rows.length > 0) {
+      for (const msg of rows) {
+        if (isOlderIso(msg.timestamp, state.avOldestTs)) state.avOldestTs = msg.timestamp;
+        if (msg.id && list.querySelector(`.av-card[data-av-id="${CSS.escape(msg.id)}"]`)) continue;
+        state.counts.av++;
+        const card = buildAviationCard(msg);
+        if (!cardMatchesAviationFilter(card)) card.style.display = "none";
+        list.appendChild(card);
+      }
+      if (rows.length < 150) state.avReachedEnd = true;
+    } else {
+      state.avReachedEnd = true;
+      list.innerHTML = `<div class="empty-hint">${escapeHtml(window.t("empty_av"))}</div>`;
+    }
+    document.getElementById("cnt-av").textContent = (total !== null ? total : state.counts.av).toLocaleString();
+    updateDbStatusLabel("av-db-status", state.counts.av, total, state.avReachedEnd);
+  } catch (_) {}
+  finally {
+    if (seq === state.avReqSeq) state.avLoadingMore = false;
+  }
+}
+
+async function loadMoreAviation() {
+  if (state.avLoadingMore || state.avReachedEnd || !state.avOldestTs) return;
+  const seq = state.avReqSeq;
+  state.avLoadingMore = true;
+  try {
+    const params = buildAviationQueryParams({ before_ts: state.avOldestTs });
+    const res = await fetch(`/api/aviation?${params.toString()}`);
+    if (seq !== state.avReqSeq || !res.ok) return;
+    const total = readTotalHeader(res, state.avTotal);
+    const rows = await res.json();
+    if (seq !== state.avReqSeq) return;
+    state.avTotal = total;
+    if (!Array.isArray(rows) || rows.length === 0) {
+      state.avReachedEnd = true;
+      updateDbStatusLabel("av-db-status", state.counts.av, state.avTotal, true);
+      return;
+    }
+    const list = document.getElementById("aviation-list");
+    for (const msg of rows) {
+      if (isOlderIso(msg.timestamp, state.avOldestTs)) state.avOldestTs = msg.timestamp;
+      if (msg.id && list.querySelector(`.av-card[data-av-id="${CSS.escape(msg.id)}"]`)) continue;
+      state.counts.av++;
+      const card = buildAviationCard(msg);
+      if (!cardMatchesAviationFilter(card)) card.style.display = "none";
+      list.appendChild(card);
+    }
+    if (rows.length < 150) state.avReachedEnd = true;
+    document.getElementById("cnt-av").textContent = (state.avTotal !== null ? state.avTotal : state.counts.av).toLocaleString();
+    updateDbStatusLabel("av-db-status", state.counts.av, state.avTotal, state.avReachedEnd);
+  } catch (_) {}
+  finally {
+    if (seq === state.avReqSeq) state.avLoadingMore = false;
+  }
+}
+
+document.getElementById("tab-aviation")?.addEventListener("scroll", (e) => {
+  const el = e.currentTarget;
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 220) {
+    loadMoreAviation();
+  }
+}, { passive: true });
+
 document.querySelectorAll(".av-proto-btn").forEach((b) => {
   b.onclick = () => {
     document.querySelectorAll(".av-proto-btn").forEach((x) => x.classList.remove("active"));
     b.classList.add("active");
-    applyAviationFilter();
+    reloadAviationByFilter();
   };
 });
 document.querySelectorAll(".av-cat-btn").forEach((b) => {
@@ -2678,7 +3035,12 @@ document.querySelectorAll(".av-cat-btn").forEach((b) => {
     });
   }
 })();
-document.getElementById("av-search")?.addEventListener("input", applyAviationFilter);
+let _avSearchTimer = 0;
+document.getElementById("av-range-filter")?.addEventListener("change", reloadAviationByFilter);
+document.getElementById("av-search")?.addEventListener("input", () => {
+  clearTimeout(_avSearchTimer);
+  _avSearchTimer = setTimeout(reloadAviationByFilter, 260);
+});
 
 let _vdl2StatsFetchTimer = 0;
 function renderVdl2Stats(s) {
@@ -2723,16 +3085,23 @@ function scheduleVdl2StatsRefresh() {
 
 function prependAviation(msg, bulk = false) {
   const list = document.getElementById("aviation-list");
+  if (msg.id && list.querySelector(`.av-card[data-av-id="${CSS.escape(msg.id)}"]`)) return;
+  if (isOlderIso(msg.timestamp, state.avOldestTs)) state.avOldestTs = msg.timestamp;
   const parsed = parseAviationPayload(msg);
   const card = buildAviationCard(msg, parsed);
-  const visible = cardMatchesAviationFilter(card);
-  if (!visible) card.style.display = "none";
-  if (visible) list.querySelector(".empty-hint")?.remove();
-  if (!bulk && msg.protocol === "VDL2") scheduleVdl2StatsRefresh();
-  state.counts.av++;
-  const evicted = prependPreservingScroll(list, card, 200);
-  if (evicted > 0) state.counts.av = Math.max(0, state.counts.av - evicted);
-  document.getElementById("cnt-av").textContent = state.counts.av;
+  const visible = bulk || cardMatchesAviationFilter(card);
+  if (!bulk && !visible) {
+    // Still update flight tracker below, but do not pollute filtered DOM or inflate counts
+  } else {
+    if (visible) list.querySelector(".empty-hint")?.remove();
+    if (!bulk && msg.protocol === "VDL2") scheduleVdl2StatsRefresh();
+    state.counts.av++;
+    if (!bulk && visible && state.avTotal !== null) state.avTotal++;
+    const evicted = prependPreservingScroll(list, card, 2000);
+    if (evicted > 0) state.counts.av = Math.max(0, state.counts.av - evicted);
+    document.getElementById("cnt-av").textContent = (state.avTotal !== null ? state.avTotal : state.counts.av).toLocaleString();
+    updateDbStatusLabel("av-db-status", state.counts.av, state.avTotal, state.avReachedEnd);
+  }
   const effFlight = msg.flight || parsed.extractedFlight;
   if (effFlight && !parsed.isAck) {
     const summaryText = parsed.summary
@@ -3358,6 +3727,12 @@ async function loadAdminForm() {
       document.getElementById("adm-adsb-log-interval").value = cfg.adsb.log_interval_secs ?? 5;
       document.getElementById("adm-adsb-log-maxmb").value = cfg.adsb.log_max_daily_mb ?? 512;
     }
+    if (document.getElementById("adm-adsb-route-provider")) {
+      const rp = (cfg.adsb.route_provider || "").trim().toLowerCase() || (cfg.adsb.route_lookup_enabled ? "adsbdb" : "off");
+      document.getElementById("adm-adsb-route-provider").value = rp;
+      document.getElementById("adm-adsb-route-key").value = cfg.adsb.route_api_key || "";
+      document.getElementById("adm-adsb-route-url").value = cfg.adsb.route_custom_url || "";
+    }
   }
 
   const devList = document.getElementById("adm-dev-list");
@@ -3586,31 +3961,12 @@ document.getElementById("btn-login-inline").onclick = async () => {
     await refreshMeta();
     await loadAdminForm();
     // Re-fetch history endpoints that returned 401 when require_login_for_audio was enabled
-    state.trOldestTs = null;
-    state.trReachedEnd = false;
-    fetch("/api/transcripts?limit=150").then((res) => (res.ok ? res.json() : null)).then((trs) => {
-      if (Array.isArray(trs)) {
-        const tl = document.getElementById("transcript-list");
-        if (tl) tl.innerHTML = "";
-        state.counts.tr = 0;
-        trs.slice().reverse().forEach((tr) => prependTranscript(tr, true));
-        if (trs.length < 150) state.trReachedEnd = true;
-        renderTimeline();
-        renderFlightBoard(true);
-        applyTranscriptFilter();
-      }
-    }).catch(() => {});
+    reloadTranscriptsByFilter();
     loadTimelineHistory(state.tlWindowSecs);
     reloadRecordingsByFilter();
-    fetch("/api/aviation?limit=150").then((res) => (res.ok ? res.json() : [])).then((avs) => {
-      if (Array.isArray(avs)) {
-        const al = document.getElementById("aviation-list");
-        if (al) al.innerHTML = "";
-        state.counts.av = 0;
-        avs.slice().reverse().forEach((m) => prependAviation(m, true));
-        renderFlightBoard();
-      }
-    }).catch(() => {});
+    reloadAviationByFilter();
+    if (state.fltDbMode) loadFlightDbHistory(true);
+    else renderFlightBoard(true);
     if (state.wsRadio) state.wsRadio.close();
     if (state.wsEvents) state.wsEvents.close();
     if (state.isAdmin && pendingEditTr) {
@@ -3870,18 +4226,25 @@ document.getElementById("btn-save-adsb")?.addEventListener("click", async () => 
     log_enabled: !!document.getElementById("adm-adsb-log-enabled")?.checked,
     log_interval_secs: Math.max(1, parseInt(document.getElementById("adm-adsb-log-interval")?.value, 10) || 5),
     log_max_daily_mb: Math.min(1024, Math.max(10, parseInt(document.getElementById("adm-adsb-log-maxmb")?.value, 10) || 512)),
+    route_provider: document.getElementById("adm-adsb-route-provider")?.value || "off",
+    route_lookup_enabled: (document.getElementById("adm-adsb-route-provider")?.value || "off") !== "off",
+    route_api_key: (document.getElementById("adm-adsb-route-key")?.value || "").trim() || null,
+    route_custom_url: (document.getElementById("adm-adsb-route-url")?.value || "").trim() || null,
   };
   const r = await fetch("/api/admin/adsb", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
   document.getElementById("adm-adsb-msg").textContent = r.ok ? "✅ " + window.t("saved_live") : "❌ " + window.t("failed");
   if (r.ok) {
+    state.routes = {};
+    state.routePending.clear();
     await loadAdminForm();
     await refreshMeta();
     drawRadarMapRings();
     fitRadarMapToRange(radarRangeNm);
     renderRadarMap();
     renderRadarScope();
+    renderFlightBoard(true);
   }
 });
 
@@ -4017,8 +4380,10 @@ async function refreshMeta() {
   document.getElementById("admin-locked").classList.toggle("hidden", auth.is_admin);
   document.getElementById("admin-console").classList.toggle("hidden", !auth.is_admin);
   document.getElementById("btn-logout-listener")?.classList.toggle("hidden", auth.is_admin || auth.role !== "listener");
-  let sttHost = stt.endpoint || "--";
-  try { sttHost = new URL(stt.endpoint).host; } catch {}
+  let sttHost = stt.endpoint || "Active";
+  if (stt.endpoint) {
+    try { sttHost = new URL(stt.endpoint).host; } catch {}
+  }
   document.getElementById("stt-status").textContent = stt.enabled ? `STT ● ${sttHost}` : window.t("stt_off");
 
   state.stationLat = profile.station_lat ?? null;
@@ -4089,19 +4454,38 @@ async function boot() {
   await refreshMeta();
   // Connect live waterfall & event WebSockets immediately so RF display starts in <50ms!
   connectWs();
+  const bootTrSeq = state.trReqSeq;
   const bootRecSeq = state.recReqSeq;
-  const [trs, recs, avs] = await Promise.all([
-    fetch("/api/transcripts?limit=150").then((r) => (r.ok ? r.json() : [])),
-    fetch("/api/recordings?limit=120").then((r) => (r.ok ? r.json() : [])),
-    fetch("/api/aviation").then((r) => (r.ok ? r.json() : [])),
+  const bootAvSeq = state.avReqSeq;
+  const [trRes, recRes, avRes] = await Promise.all([
+    fetch("/api/transcripts?limit=150").catch(() => null),
+    fetch("/api/recordings?limit=120").catch(() => null),
+    fetch("/api/aviation?limit=150").catch(() => null),
   ]);
-  trs.reverse().forEach((tr) => prependTranscript(tr, true));
-  if (Array.isArray(trs) && trs.length < 150) state.trReachedEnd = true;
-  if (bootRecSeq === state.recReqSeq) {
-    recs.reverse().forEach(prependRecording);
-    if (Array.isArray(recs) && recs.length < 120) state.recReachedEnd = true;
+  const trs = trRes && trRes.ok ? await trRes.json() : [];
+  const recs = recRes && recRes.ok ? await recRes.json() : [];
+  const avs = avRes && avRes.ok ? await avRes.json() : [];
+  if (bootTrSeq === state.trReqSeq) {
+    state.trTotal = readTotalHeader(trRes, trs.length);
+    trs.reverse().forEach((tr) => prependTranscript(tr, true));
+    if (Array.isArray(trs) && trs.length < 150) state.trReachedEnd = true;
+    document.getElementById("cnt-tr").textContent = (state.trTotal !== null ? state.trTotal : state.counts.tr).toLocaleString();
+    updateDbStatusLabel("tr-db-status", state.counts.tr, state.trTotal, state.trReachedEnd);
   }
-  avs.reverse().forEach((av) => prependAviation(av, true));
+  if (bootRecSeq === state.recReqSeq) {
+    state.recTotal = readTotalHeader(recRes, recs.length);
+    recs.reverse().forEach((r) => prependRecording(r, true));
+    if (Array.isArray(recs) && recs.length < 120) state.recReachedEnd = true;
+    document.getElementById("cnt-rec").textContent = (state.recTotal !== null ? state.recTotal : state.counts.rec).toLocaleString();
+    updateDbStatusLabel("rec-db-status", state.counts.rec, state.recTotal, state.recReachedEnd);
+  }
+  if (bootAvSeq === state.avReqSeq) {
+    state.avTotal = readTotalHeader(avRes, avs.length);
+    avs.reverse().forEach((av) => prependAviation(av, true));
+    if (Array.isArray(avs) && avs.length < 150) state.avReachedEnd = true;
+    document.getElementById("cnt-av").textContent = (state.avTotal !== null ? state.avTotal : state.counts.av).toLocaleString();
+    updateDbStatusLabel("av-db-status", state.counts.av, state.avTotal, state.avReachedEnd);
+  }
   renderTimeline();
   renderFlightBoard();
   applyTranscriptFilter();

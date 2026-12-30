@@ -233,6 +233,7 @@
               <option value="alt">Lowest Alt</option>
             </select>
             <button id="btn-flt-active-only" class="mini-pill" title="Show only flights heard in last 20m or live on ADS-B">Active &lt;20m</button>
+            <button id="btn-flt-db-mode" class="mini-pill" title="Browse all historical flights in the entire SQLite database">🗄 All DB</button>
             <button id="btn-toggle-radar" class="mini-pill" title="Open ADS-B Radar Map">🗺 Map</button>
             <span id="flt-summary" class="mono-dim">0 active</span>
           </div>
@@ -281,8 +282,19 @@
 
         <div id="tab-transcripts" class="feed-panel">
           <div class="flt-toolbar">
-            <input id="tr-search" class="field-input flt-search" type="text" placeholder="Search transcripts / callsign..." />
+            <select id="tr-ch-filter" class="hud-select" title="Filter by channel" style="min-width:155px">
+              <option value="all">All Channels</option>
+              <option value="auto">Auto-Discovered</option>
+            </select>
+            <select id="tr-range-filter" class="hud-select" title="Time range">
+              <option value="0">All Time</option>
+              <option value="86400">24h</option>
+              <option value="604800">7d</option>
+              <option value="2592000">30d</option>
+            </select>
+            <input id="tr-search" class="field-input flt-search" type="text" placeholder="Search full DB (text / callsign / channel)..." />
             <button id="btn-tr-star-filter" class="mini-pill" title="Bookmarked only">★</button>
+            <span id="tr-db-status" class="mono-dim"></span>
           </div>
           <div id="transcript-list" class="chat-stream">
             <div class="empty-hint" data-i18n="empty_atc">Waiting for voice activity to transcribe...</div>
@@ -291,11 +303,18 @@
 
         <div id="tab-recordings" class="feed-panel">
           <div class="av-bar">
-            <select id="rec-ch-filter" class="hud-select" title="Filter by channel / frequency" style="min-width:190px">
+            <select id="rec-ch-filter" class="hud-select" title="Filter by channel / frequency" style="min-width:175px">
               <option value="all">All Frequencies</option>
               <option value="auto">Auto-Discovered Only</option>
             </select>
-            <input id="rec-search" class="hud-input" placeholder="Filter freq (e.g. 121.425) / channel..." style="flex:1;min-width:160px;max-width:280px" />
+            <select id="rec-range-filter" class="hud-select" title="Time range">
+              <option value="0">All Time</option>
+              <option value="86400">24h</option>
+              <option value="604800">7d</option>
+              <option value="2592000">30d</option>
+            </select>
+            <input id="rec-search" class="hud-input" placeholder="Search full DB: freq (121.425) / channel / file..." style="flex:1;min-width:160px;max-width:280px" />
+            <span id="rec-db-status" class="mono-dim" style="margin-left:auto"></span>
           </div>
           <div id="recording-list" class="chat-stream">
             <div class="empty-hint" data-i18n="empty_rec">No recorded clips yet.</div>
@@ -304,7 +323,13 @@
 
         <div id="tab-aviation" class="feed-panel">
           <div class="av-bar">
-            <input id="av-search" class="hud-input" placeholder="Filter flight / tail / label / text..." style="max-width:210px" />
+            <select id="av-range-filter" class="hud-select" title="Time range">
+              <option value="0">All Time</option>
+              <option value="86400">24h</option>
+              <option value="604800">7d</option>
+              <option value="2592000">30d</option>
+            </select>
+            <input id="av-search" class="hud-input" placeholder="Full-text search (e.g. QNH, CLRD, tail, freq)..." style="max-width:260px" />
             <div class="av-pills">
               <button class="rf-btn av-proto-btn active" data-proto="all">All</button>
               <button class="rf-btn av-proto-btn" data-proto="ACARS">ACARS</button>
@@ -319,6 +344,7 @@
               <button class="rf-btn av-cat-btn" data-cat="maint" data-i18n="av_cat_maint">Maint</button>
             </div>
             <label class="chk-line" style="font-size:11.5px;margin-left:auto"><input id="av-hide-ack" type="checkbox" checked /><span>Hide ACK / Link</span></label>
+            <span id="av-db-status" class="mono-dim"></span>
           </div>
           <div id="vdl2-stats-bar" class="vdl2-stats-bar hidden"></div>
           <div id="aviation-list" class="chat-stream">
@@ -660,6 +686,30 @@
                 <label class="field"><span>Log Interval (seconds)</span><input id="adm-adsb-log-interval" class="field-input" type="number" min="1" max="60" value="5" /></label>
                 <label class="field"><span>Daily Size Cap (MB, max 1024)</span><input id="adm-adsb-log-maxmb" class="field-input" type="number" min="10" max="1024" value="512" /></label>
               </div>
+            </div>
+            <div class="cfg-card" style="margin-top:10px">
+              <div class="cfg-card-title">Flight Route Lookup Provider</div>
+              <div class="grid-2">
+                <label class="field">
+                  <span>Route Data Source</span>
+                  <select id="adm-adsb-route-provider" class="field-input">
+                    <option value="off">Off (Offline / No External Lookup)</option>
+                    <option value="adsbdb">adsbdb.com (Free, No Key)</option>
+                    <option value="adsblol">adsb.lol Routeset (Free, Position-Aware)</option>
+                    <option value="hexdb">hexdb.io (Free, No Key)</option>
+                    <option value="flightaware">FlightAware AeroAPI v4 (API Key)</option>
+                    <option value="custom">Custom HTTP JSON URL</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>API Key (FlightAware / Custom Bearer)</span>
+                  <input id="adm-adsb-route-key" class="field-input" type="password" placeholder="Optional API key" autocomplete="off" />
+                </label>
+              </div>
+              <label class="field" style="margin-top:8px">
+                <span>Custom Route URL Template (must contain <code>{callsign}</code>)</span>
+                <input id="adm-adsb-route-url" class="field-input" placeholder="https://example.com/api/route/{callsign}" />
+              </label>
             </div>
             <div class="cfg-card" style="margin-top:10px;background:rgba(15,23,42,0.45)">
               <div class="cfg-card-title">Recommended Production Setup (systemd + RAM tmpfs)</div>

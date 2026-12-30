@@ -286,6 +286,8 @@ async fn main() -> Result<()> {
         .route("/api/transcripts", get(api_transcripts))
         .route("/api/transcripts/{id}", post(api_update_transcript))
         .route("/api/aviation", get(api_aviation))
+        .route("/api/db/stats", get(api_db_stats))
+        .route("/api/flights/history", get(api_flights_history))
         .route("/api/vdl2/stats", get(api_vdl2_stats))
         .route("/api/adsb", get(api_adsb))
         .route("/api/weather", get(api_weather))
@@ -536,8 +538,15 @@ async fn api_channels(State(ctx): State<AppCtx>) -> impl IntoResponse {
 struct HistoryQuery {
     since_secs: Option<i64>,
     before_ts: Option<String>,
+    from_ts: Option<String>,
+    to_ts: Option<String>,
     channel_id: Option<String>,
+    flight: Option<String>,
+    protocol: Option<String>,
+    q: Option<String>,
+    bookmarked: Option<bool>,
     limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 async fn api_recordings(
@@ -548,13 +557,24 @@ async fn api_recordings(
     if !ctx.can_listen(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!([]))).into_response();
     }
-    let recs = ctx.state.db.query_recordings_filtered(
+    let (recs, total) = ctx.state.db.query_recordings_search(
         q.since_secs,
         q.before_ts.as_deref(),
         q.channel_id.as_deref(),
+        q.q.as_deref(),
+        q.from_ts.as_deref(),
+        q.to_ts.as_deref(),
         q.limit.unwrap_or(500),
+        q.offset.unwrap_or(0),
     );
-    Json(recs).into_response()
+    (
+        [(
+            header::HeaderName::from_static("x-total-count"),
+            total.to_string(),
+        )],
+        Json(recs),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -782,19 +802,85 @@ async fn api_transcripts(
     if !ctx.can_listen(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!([]))).into_response();
     }
-    let list = ctx
-        .state
-        .db
-        .query_transcripts(q.since_secs, q.before_ts.as_deref(), q.limit.unwrap_or(2000));
-    Json(list).into_response()
+    let (list, total) = ctx.state.db.query_transcripts_filtered(
+        q.since_secs,
+        q.before_ts.as_deref(),
+        q.channel_id.as_deref(),
+        q.flight.as_deref(),
+        q.q.as_deref(),
+        q.bookmarked.unwrap_or(false),
+        q.from_ts.as_deref(),
+        q.to_ts.as_deref(),
+        q.limit.unwrap_or(2000),
+        q.offset.unwrap_or(0),
+    );
+    (
+        [(
+            header::HeaderName::from_static("x-total-count"),
+            total.to_string(),
+        )],
+        Json(list),
+    )
+        .into_response()
 }
 
-async fn api_aviation(State(ctx): State<AppCtx>, headers: HeaderMap) -> impl IntoResponse {
+async fn api_aviation(
+    State(ctx): State<AppCtx>,
+    headers: HeaderMap,
+    Query(q): Query<HistoryQuery>,
+) -> impl IntoResponse {
     if !ctx.can_listen(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!([]))).into_response();
     }
-    let list: Vec<_> = ctx.state.aviation_msgs.read().iter().cloned().collect();
-    Json(list).into_response()
+    let (list, total) = ctx.state.db.query_aviation_filtered(
+        q.since_secs,
+        q.protocol.as_deref(),
+        q.flight.as_deref(),
+        q.q.as_deref(),
+        q.before_ts.as_deref(),
+        q.from_ts.as_deref(),
+        q.to_ts.as_deref(),
+        q.limit.unwrap_or(200),
+        q.offset.unwrap_or(0),
+    );
+    (
+        [(
+            header::HeaderName::from_static("x-total-count"),
+            total.to_string(),
+        )],
+        Json(list),
+    )
+        .into_response()
+}
+
+async fn api_db_stats(State(ctx): State<AppCtx>, headers: HeaderMap) -> impl IntoResponse {
+    if !ctx.can_listen(&headers) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({}))).into_response();
+    }
+    Json(ctx.state.db.db_stats()).into_response()
+}
+
+async fn api_flights_history(
+    State(ctx): State<AppCtx>,
+    headers: HeaderMap,
+    Query(q): Query<HistoryQuery>,
+) -> impl IntoResponse {
+    if !ctx.can_listen(&headers) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!([]))).into_response();
+    }
+    let (list, total) = ctx.state.db.query_flights_history(
+        q.q.as_deref(),
+        q.limit.unwrap_or(100),
+        q.offset.unwrap_or(0),
+    );
+    (
+        [(
+            header::HeaderName::from_static("x-total-count"),
+            total.to_string(),
+        )],
+        Json(list),
+    )
+        .into_response()
 }
 
 async fn api_adsb(State(ctx): State<AppCtx>, headers: HeaderMap) -> impl IntoResponse {
@@ -981,7 +1067,17 @@ async fn api_flight_route(
     if !ctx.can_listen(&headers) {
         return (StatusCode::UNAUTHORIZED, Json(Option::<FlightRouteInfo>::None)).into_response();
     }
-    if !ctx.state.config.read().adsb.route_lookup_enabled {
+    let (provider, api_key, custom_url, station_lat, station_lon) = {
+        let cfg = ctx.state.config.read();
+        (
+            cfg.adsb.effective_route_provider(),
+            cfg.adsb.route_api_key.clone(),
+            cfg.adsb.route_custom_url.clone(),
+            cfg.adsb.station_lat,
+            cfg.adsb.station_lon,
+        )
+    };
+    if provider == "off" {
         return Json(Option::<FlightRouteInfo>::None).into_response();
     }
     let code = callsign.trim().to_ascii_uppercase();
@@ -991,31 +1087,172 @@ async fn api_flight_route(
     if let Some(cached) = ctx.route_cache.read().get(&code).cloned() {
         return Json(cached).into_response();
     }
-    let url = format!("https://api.adsbdb.com/v0/callsign/{code}");
-    let info = match ctx.route_http.get(&url).send().await {
-        Ok(resp) if resp.status().is_success() => resp
-            .json::<serde_json::Value>()
-            .await
-            .ok()
-            .and_then(|v| {
-                let fr = v.get("response")?.get("flightroute")?;
-                let origin = fr.get("origin");
-                let dest = fr.get("destination");
-                let origin_iata = origin.and_then(|o| o.get("iata_code")).and_then(|s| s.as_str()).map(|s| s.to_string());
-                let dest_iata = dest.and_then(|d| d.get("iata_code")).and_then(|s| s.as_str()).map(|s| s.to_string());
-                if origin_iata.is_none() && dest_iata.is_none() {
-                    return None;
-                }
-                Some(FlightRouteInfo {
-                    callsign: code.clone(),
-                    iata: fr.get("callsign_iata").and_then(|s| s.as_str()).map(|s| s.to_string()),
-                    airline: fr.get("airline").and_then(|a| a.get("name")).and_then(|s| s.as_str()).map(|s| s.to_string()),
-                    origin_iata,
-                    origin_city: origin.and_then(|o| o.get("municipality")).and_then(|s| s.as_str()).map(|s| s.to_string()),
-                    dest_iata,
-                    dest_city: dest.and_then(|d| d.get("municipality")).and_then(|s| s.as_str()).map(|s| s.to_string()),
-                })
-            }),
+
+    let parse_dash_route = |route_str: &str, code: &str| -> Option<FlightRouteInfo> {
+        let parts: Vec<&str> = route_str.split('-').map(str::trim).filter(|s| !s.is_empty()).collect();
+        if parts.len() < 2 {
+            return None;
+        }
+        Some(FlightRouteInfo {
+            callsign: code.to_string(),
+            iata: None,
+            airline: None,
+            origin_iata: Some(parts[0].to_string()),
+            origin_city: None,
+            dest_iata: Some(parts[parts.len() - 1].to_string()),
+            dest_city: None,
+        })
+    };
+
+    let info: Option<FlightRouteInfo> = match provider.as_str() {
+        "adsbdb" => {
+            let url = format!("https://api.adsbdb.com/v0/callsign/{code}");
+            match ctx.route_http.get(&url).send().await {
+                Ok(resp) if resp.status().is_success() => resp.json::<serde_json::Value>().await.ok().and_then(|v| {
+                    let fr = v.get("response")?.get("flightroute")?;
+                    let origin = fr.get("origin");
+                    let dest = fr.get("destination");
+                    let origin_iata = origin.and_then(|o| o.get("iata_code")).and_then(|s| s.as_str()).map(|s| s.to_string());
+                    let dest_iata = dest.and_then(|d| d.get("iata_code")).and_then(|s| s.as_str()).map(|s| s.to_string());
+                    if origin_iata.is_none() && dest_iata.is_none() {
+                        return None;
+                    }
+                    Some(FlightRouteInfo {
+                        callsign: code.clone(),
+                        iata: fr.get("callsign_iata").and_then(|s| s.as_str()).map(|s| s.to_string()),
+                        airline: fr.get("airline").and_then(|a| a.get("name")).and_then(|s| s.as_str()).map(|s| s.to_string()),
+                        origin_iata,
+                        origin_city: origin.and_then(|o| o.get("municipality")).and_then(|s| s.as_str()).map(|s| s.to_string()),
+                        dest_iata,
+                        dest_city: dest.and_then(|d| d.get("municipality")).and_then(|s| s.as_str()).map(|s| s.to_string()),
+                    })
+                }),
+                _ => None,
+            }
+        }
+        "adsblol" => {
+            let (lat, lon) = {
+                let map = ctx.state.adsb_aircraft.read();
+                map.get(&code)
+                    .and_then(|a| a.lat.zip(a.lon))
+                    .or_else(|| station_lat.zip(station_lon))
+                    .unwrap_or((0.0, 0.0))
+            };
+            let payload = serde_json::json!({
+                "planes": [{ "callsign": code, "lat": lat, "lng": lon }]
+            });
+            match ctx
+                .route_http
+                .post("https://api.adsb.lol/api/0/routeset")
+                .header(header::ACCEPT, "application/json")
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => resp.json::<serde_json::Value>().await.ok().and_then(|v| {
+                    let first = v.as_array()?.first()?;
+                    if let Some(airports) = first.get("_airports").and_then(|a| a.as_array()) {
+                        if airports.len() >= 2 {
+                            let o = airports.first()?;
+                            let d = airports.last()?;
+                            let oi = o.get("iata").or_else(|| o.get("icao")).and_then(|s| s.as_str()).map(|s| s.to_string());
+                            let di = d.get("iata").or_else(|| d.get("icao")).and_then(|s| s.as_str()).map(|s| s.to_string());
+                            if oi.is_some() || di.is_some() {
+                                return Some(FlightRouteInfo {
+                                    callsign: code.clone(),
+                                    iata: None,
+                                    airline: None,
+                                    origin_iata: oi,
+                                    origin_city: o.get("location").and_then(|s| s.as_str()).map(|s| s.to_string()),
+                                    dest_iata: di,
+                                    dest_city: d.get("location").and_then(|s| s.as_str()).map(|s| s.to_string()),
+                                });
+                            }
+                        }
+                    }
+                    first
+                        .get("_airport_codes_iata")
+                        .or_else(|| first.get("airport_codes"))
+                        .and_then(|s| s.as_str())
+                        .and_then(|r| parse_dash_route(r, &code))
+                }),
+                _ => None,
+            }
+        }
+        "hexdb" => {
+            let url = format!("https://hexdb.io/api/v1/route/iata/{code}");
+            match ctx.route_http.get(&url).send().await {
+                Ok(resp) if resp.status().is_success() => resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("route")?.as_str().and_then(|r| parse_dash_route(r, &code))),
+                _ => None,
+            }
+        }
+        "flightaware" => {
+            let Some(key) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Json(Option::<FlightRouteInfo>::None).into_response();
+            };
+            let url = format!("https://aeroapi.flightaware.com/aeroapi/flights/{code}?max_pages=1");
+            match ctx.route_http.get(&url).header("x-apikey", key).send().await {
+                Ok(resp) if resp.status().is_success() => resp.json::<serde_json::Value>().await.ok().and_then(|v| {
+                    let f = v.get("flights")?.as_array()?.first()?;
+                    let o = f.get("origin");
+                    let d = f.get("destination");
+                    let oi = o.and_then(|x| x.get("code_iata").or_else(|| x.get("code_icao"))).and_then(|s| s.as_str()).map(|s| s.to_string());
+                    let di = d.and_then(|x| x.get("code_iata").or_else(|| x.get("code_icao"))).and_then(|s| s.as_str()).map(|s| s.to_string());
+                    if oi.is_none() && di.is_none() {
+                        return None;
+                    }
+                    Some(FlightRouteInfo {
+                        callsign: code.clone(),
+                        iata: f.get("ident_iata").and_then(|s| s.as_str()).map(|s| s.to_string()),
+                        airline: f.get("operator").and_then(|s| s.as_str()).map(|s| s.to_string()),
+                        origin_iata: oi,
+                        origin_city: o.and_then(|x| x.get("city")).and_then(|s| s.as_str()).map(|s| s.to_string()),
+                        dest_iata: di,
+                        dest_city: d.and_then(|x| x.get("city")).and_then(|s| s.as_str()).map(|s| s.to_string()),
+                    })
+                }),
+                _ => None,
+            }
+        }
+        "custom" => {
+            let Some(tmpl) = custom_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Json(Option::<FlightRouteInfo>::None).into_response();
+            };
+            if !(tmpl.starts_with("http://") || tmpl.starts_with("https://")) {
+                return Json(Option::<FlightRouteInfo>::None).into_response();
+            }
+            let url = tmpl.replace("{callsign}", &code);
+            let mut req = ctx.route_http.get(&url);
+            if let Some(key) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                req = req.bearer_auth(key);
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => resp.json::<serde_json::Value>().await.ok().and_then(|v| {
+                    if let Some(r) = v.get("route").and_then(|s| s.as_str()) {
+                        return parse_dash_route(r, &code);
+                    }
+                    let oi = v.get("origin_iata").or_else(|| v.get("origin")).and_then(|s| s.as_str()).map(|s| s.to_string());
+                    let di = v.get("dest_iata").or_else(|| v.get("destination")).and_then(|s| s.as_str()).map(|s| s.to_string());
+                    if oi.is_none() && di.is_none() {
+                        return None;
+                    }
+                    Some(FlightRouteInfo {
+                        callsign: code.clone(),
+                        iata: v.get("iata").and_then(|s| s.as_str()).map(|s| s.to_string()),
+                        airline: v.get("airline").and_then(|s| s.as_str()).map(|s| s.to_string()),
+                        origin_iata: oi,
+                        origin_city: v.get("origin_city").and_then(|s| s.as_str()).map(|s| s.to_string()),
+                        dest_iata: di,
+                        dest_city: v.get("dest_city").and_then(|s| s.as_str()).map(|s| s.to_string()),
+                    })
+                }),
+                _ => None,
+            }
+        }
         _ => None,
     };
     {
@@ -1241,10 +1478,24 @@ async fn api_admin_update_adsb(
         }
     }
     new_adsb.poll_secs = new_adsb.poll_secs.clamp(1, 300);
+    let prov = new_adsb.effective_route_provider();
+    new_adsb.route_provider = prov.clone();
+    new_adsb.route_lookup_enabled = prov != "off";
+    if prov == "custom" {
+        let cu = new_adsb.route_custom_url.as_deref().map(str::trim).unwrap_or("");
+        if !(cu.starts_with("http://") || cu.starts_with("https://")) || !cu.contains("{callsign}") {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Custom route URL must start with http:// or https:// and contain {callsign}",
+            )
+                .into_response();
+        }
+    }
     if !new_adsb.enabled {
         ctx.state.adsb_aircraft.write().clear();
         *ctx.state.adsb_updated_at.write() = None;
     }
+    ctx.route_cache.write().clear();
     ctx.state.config.write().adsb = new_adsb.clone();
     if let Err(e) = ctx.save_config() {
         return (StatusCode::INTERNAL_SERVER_ERROR, format!("Save failed: {e}")).into_response();

@@ -48,6 +48,10 @@ timeout_secs = 12
 enabled = false
 aircraft_json_url = "http://127.0.0.1:8080/data/aircraft.json"
 poll_secs = 3
+# Opt-in flight route lookup provider: "off", "adsbdb", "adsblol", "hexdb", "flightaware", or "custom"
+route_provider = "off"
+# route_api_key = ""
+# route_custom_url = "https://example.com/api/route/{callsign}"
 
 # Device 1: USRP B210 covering full VHF Airband (116 - 140 MHz)
 [[devices]]

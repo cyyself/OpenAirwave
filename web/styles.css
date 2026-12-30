@@ -1053,8 +1053,9 @@ html, body {
 /* Flight Tracker Panel & Badges */
 .flt-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   padding: 8px 14px;
   border-bottom: 1px solid var(--border);
   background: var(--panel);

@@ -309,9 +309,18 @@ pub struct AdsbConfig {
     /// Hard daily log size cap in MB per UTC day (clamped to 10..=1024 MB, default: 512 MB).
     #[serde(default = "default_adsb_log_max_daily_mb")]
     pub log_max_daily_mb: u64,
-    /// Opt-in online flight route lookup via `api.adsbdb.com` (default: false for offline/privacy safety).
+    /// Opt-in online flight route lookup via `api.adsbdb.com` (legacy toggle; superseded by `route_provider`).
     #[serde(default)]
     pub route_lookup_enabled: bool,
+    /// Flight route provider: `"off"`, `"adsbdb"`, `"adsblol"`, `"hexdb"`, `"flightaware"`, or `"custom"`.
+    #[serde(default)]
+    pub route_provider: String,
+    /// Optional API key for `"flightaware"` (`x-apikey`) or `"custom"` (`Authorization: Bearer ...`).
+    #[serde(default)]
+    pub route_api_key: Option<String>,
+    /// Custom route URL template containing `{callsign}` (used when `route_provider = "custom"`).
+    #[serde(default)]
+    pub route_custom_url: Option<String>,
 }
 
 impl AdsbConfig {
@@ -329,6 +338,22 @@ impl AdsbConfig {
         }
         out
     }
+
+    /// Resolve effective route provider (`"off"`, `"adsbdb"`, `"adsblol"`, `"hexdb"`, `"flightaware"`, `"custom"`).
+    pub fn effective_route_provider(&self) -> String {
+        let p = self.route_provider.trim().to_ascii_lowercase();
+        match p.as_str() {
+            "off" | "adsbdb" | "adsblol" | "hexdb" | "flightaware" | "custom" => p,
+            "" => {
+                if self.route_lookup_enabled {
+                    "adsbdb".to_string()
+                } else {
+                    "off".to_string()
+                }
+            }
+            _ => "off".to_string(),
+        }
+    }
 }
 
 impl Default for AdsbConfig {
@@ -343,6 +368,9 @@ impl Default for AdsbConfig {
             log_interval_secs: default_adsb_log_interval_secs(),
             log_max_daily_mb: default_adsb_log_max_daily_mb(),
             route_lookup_enabled: false,
+            route_provider: "off".to_string(),
+            route_api_key: None,
+            route_custom_url: None,
         }
     }
 }

@@ -11,6 +11,22 @@ fn fmt_utc(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
+fn escape_like(term: &str) -> String {
+    let mut out = String::with_capacity(term.len() + 4);
+    out.push('%');
+    for ch in term.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('%');
+    out
+}
+
 fn normalize_ts_cursor(raw: &str) -> Option<String> {
     DateTime::parse_from_rfc3339(raw.trim())
         .ok()
@@ -124,6 +140,26 @@ impl Database {
         let _ = conn.execute("ALTER TABLE transcripts ADD COLUMN verified_text TEXT", []);
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_transcripts_bm_ts ON transcripts(timestamp DESC) WHERE bookmarked = 1",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_transcripts_ch_ts ON transcripts(channel_id, timestamp DESC)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_transcripts_flight ON transcripts(flight) WHERE flight IS NOT NULL AND flight != ''",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_aviation_ts ON aviation_msgs(timestamp DESC)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_aviation_proto_ts ON aviation_msgs(protocol, timestamp DESC)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_aviation_flight ON aviation_msgs(flight) WHERE flight IS NOT NULL AND flight != ''",
             [],
         );
         Ok(Self {
@@ -507,6 +543,156 @@ impl Database {
         out
     }
 
+    /// Full-database filtered transcript search with cursor/offset pagination and exact total count.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_transcripts_filtered(
+        &self,
+        since_secs: Option<i64>,
+        before_ts: Option<&str>,
+        channel_id: Option<&str>,
+        flight: Option<&str>,
+        q: Option<&str>,
+        bookmarked_only: bool,
+        from_ts: Option<&str>,
+        to_ts: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> (Vec<TranscriptEntry>, u64) {
+        let conn = self.conn.lock();
+        let mut clauses: Vec<String> = Vec::new();
+        let mut pvals: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let mut count_clauses: Vec<String> = Vec::new();
+        let mut count_pvals: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+        if let Some(s) = since_secs.filter(|&s| s > 0) {
+            let c = fmt_utc(Utc::now() - Duration::seconds(s));
+            pvals.push(Box::new(c.clone()));
+            clauses.push(format!("timestamp >= ?{}", pvals.len()));
+            count_pvals.push(Box::new(c));
+            count_clauses.push(format!("timestamp >= ?{}", count_pvals.len()));
+        }
+        if let Some(raw_from) = from_ts.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(norm) = normalize_ts_cursor(raw_from) {
+                pvals.push(Box::new(norm.clone()));
+                clauses.push(format!("timestamp >= ?{}", pvals.len()));
+                count_pvals.push(Box::new(norm));
+                count_clauses.push(format!("timestamp >= ?{}", count_pvals.len()));
+            }
+        }
+        if let Some(raw_to) = to_ts.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(norm) = normalize_ts_cursor(raw_to) {
+                pvals.push(Box::new(norm.clone()));
+                clauses.push(format!("timestamp <= ?{}", pvals.len()));
+                count_pvals.push(Box::new(norm));
+                count_clauses.push(format!("timestamp <= ?{}", count_pvals.len()));
+            }
+        }
+        if let Some(ch) = channel_id.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+            if ch == "auto" {
+                clauses.push("channel_id GLOB 'auto-*'".to_string());
+                count_clauses.push("channel_id GLOB 'auto-*'".to_string());
+            } else {
+                pvals.push(Box::new(ch.to_string()));
+                clauses.push(format!("channel_id = ?{}", pvals.len()));
+                count_pvals.push(Box::new(ch.to_string()));
+                count_clauses.push(format!("channel_id = ?{}", count_pvals.len()));
+            }
+        }
+        if let Some(flt) = flight.map(str::trim).filter(|s| !s.is_empty()) {
+            let pat = escape_like(&flt.to_ascii_uppercase());
+            pvals.push(Box::new(pat.clone()));
+            clauses.push(format!("UPPER(COALESCE(flight, '')) LIKE ?{} ESCAPE '\\'", pvals.len()));
+            count_pvals.push(Box::new(pat));
+            count_clauses.push(format!("UPPER(COALESCE(flight, '')) LIKE ?{} ESCAPE '\\'", count_pvals.len()));
+        }
+        if bookmarked_only {
+            clauses.push("COALESCE(bookmarked, 0) = 1".to_string());
+            count_clauses.push("COALESCE(bookmarked, 0) = 1".to_string());
+        }
+        if let Some(search) = q.map(str::trim).filter(|s| !s.is_empty()) {
+            for term in search.split_whitespace().take(6) {
+                let pat = escape_like(term);
+                pvals.push(Box::new(pat.clone()));
+                let idx = pvals.len();
+                clauses.push(format!(
+                    "(text LIKE ?{idx} ESCAPE '\\' OR COALESCE(verified_text, '') LIKE ?{idx} ESCAPE '\\' OR COALESCE(flight, '') LIKE ?{idx} ESCAPE '\\' OR channel_name LIKE ?{idx} ESCAPE '\\' OR channel_id LIKE ?{idx} ESCAPE '\\')"
+                ));
+                count_pvals.push(Box::new(pat));
+                let cidx = count_pvals.len();
+                count_clauses.push(format!(
+                    "(text LIKE ?{cidx} ESCAPE '\\' OR COALESCE(verified_text, '') LIKE ?{cidx} ESCAPE '\\' OR COALESCE(flight, '') LIKE ?{cidx} ESCAPE '\\' OR channel_name LIKE ?{cidx} ESCAPE '\\' OR channel_id LIKE ?{cidx} ESCAPE '\\')"
+                ));
+            }
+        }
+        if let Some(raw_before) = before_ts.map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(norm) = normalize_ts_cursor(raw_before) else {
+                return (Vec::new(), 0);
+            };
+            pvals.push(Box::new(norm));
+            clauses.push(format!("timestamp < ?{}", pvals.len()));
+        }
+
+        let count_where = if count_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", count_clauses.join(" AND "))
+        };
+        let count_refs: Vec<&dyn rusqlite::ToSql> = count_pvals.iter().map(|b| b.as_ref()).collect();
+        let total: u64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM transcripts {count_where}"),
+                count_refs.as_slice(),
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+            )
+            .unwrap_or(0);
+
+        let lim = limit.clamp(1, 5000) as i64;
+        let off = offset.min(5_000_000) as i64;
+        pvals.push(Box::new(lim));
+        let lim_idx = pvals.len();
+        pvals.push(Box::new(off));
+        let off_idx = pvals.len();
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {} ", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT id, recording_id, channel_id, channel_name, freq_hz, timestamp, duration_secs,
+                    CASE WHEN verified_text IS NOT NULL AND verified_text != '' THEN verified_text ELSE text END,
+                    flight, audio_url, latency_ms
+             FROM transcripts {where_sql}ORDER BY timestamp DESC, id DESC LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+        );
+        let refs: Vec<&dyn rusqlite::ToSql> = pvals.iter().map(|b| b.as_ref()).collect();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(refs.as_slice(), |row| {
+                let ts_str: String = row.get(5)?;
+                let timestamp = DateTime::parse_from_rfc3339(&ts_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                Ok(TranscriptEntry {
+                    id: row.get(0)?,
+                    recording_id: row.get(1)?,
+                    channel_id: row.get(2)?,
+                    channel_name: row.get(3)?,
+                    freq_hz: row.get(4)?,
+                    timestamp,
+                    duration_secs: row.get::<_, f64>(6)? as f32,
+                    text: row.get(7)?,
+                    flight: row.get(8)?,
+                    audio_url: row.get(9)?,
+                    latency_ms: row.get::<_, i64>(10)? as u64,
+                })
+            }) {
+                for r in rows.flatten() {
+                    out.push(r);
+                }
+            }
+        }
+        (out, total)
+    }
+
     /// Query recordings newest-first.
     pub fn query_recordings(&self, since_secs: Option<i64>, limit: usize) -> Vec<RecordingEntry> {
         self.query_recordings_filtered(since_secs, None, None, limit)
@@ -596,6 +782,169 @@ impl Database {
             }
         }
         out
+    }
+
+    /// Full-database filtered recordings search (supports text/MHz query, date range, cursor/offset, total count).
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_recordings_search(
+        &self,
+        since_secs: Option<i64>,
+        before_ts: Option<&str>,
+        channel_id: Option<&str>,
+        q: Option<&str>,
+        from_ts: Option<&str>,
+        to_ts: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> (Vec<RecordingEntry>, u64) {
+        let conn = self.conn.lock();
+        let mut clauses: Vec<String> = Vec::new();
+        let mut pvals: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let mut count_clauses: Vec<String> = Vec::new();
+        let mut count_pvals: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+        if let Some(s) = since_secs.filter(|&s| s > 0) {
+            let c = fmt_utc(Utc::now() - Duration::seconds(s));
+            pvals.push(Box::new(c.clone()));
+            clauses.push(format!("started_at >= ?{}", pvals.len()));
+            count_pvals.push(Box::new(c));
+            count_clauses.push(format!("started_at >= ?{}", count_pvals.len()));
+        }
+        if let Some(raw_from) = from_ts.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(norm) = normalize_ts_cursor(raw_from) {
+                pvals.push(Box::new(norm.clone()));
+                clauses.push(format!("started_at >= ?{}", pvals.len()));
+                count_pvals.push(Box::new(norm));
+                count_clauses.push(format!("started_at >= ?{}", count_pvals.len()));
+            }
+        }
+        if let Some(raw_to) = to_ts.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(norm) = normalize_ts_cursor(raw_to) {
+                pvals.push(Box::new(norm.clone()));
+                clauses.push(format!("started_at <= ?{}", pvals.len()));
+                count_pvals.push(Box::new(norm));
+                count_clauses.push(format!("started_at <= ?{}", count_pvals.len()));
+            }
+        }
+        if let Some(ch) = channel_id.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+            if ch == "auto" {
+                clauses.push("channel_id GLOB 'auto-*'".to_string());
+                count_clauses.push("channel_id GLOB 'auto-*'".to_string());
+            } else {
+                pvals.push(Box::new(ch.to_string()));
+                clauses.push(format!("channel_id = ?{}", pvals.len()));
+                count_pvals.push(Box::new(ch.to_string()));
+                count_clauses.push(format!("channel_id = ?{}", count_pvals.len()));
+            }
+        }
+        if let Some(search) = q.map(str::trim).filter(|s| !s.is_empty()) {
+            let pat = format!("%{search}%");
+            if let Ok(mhz) = search.parse::<f64>() {
+                if (10.0..=2000.0).contains(&mhz) {
+                    let hz = (mhz * 1_000_000.0).round() as i64;
+                    let lo = hz - 2_000;
+                    let hi = hz + 2_000;
+                    pvals.push(Box::new(pat.clone()));
+                    let pidx = pvals.len();
+                    pvals.push(Box::new(lo));
+                    let lidx = pvals.len();
+                    pvals.push(Box::new(hi));
+                    let hidx = pvals.len();
+                    clauses.push(format!(
+                        "(channel_name LIKE ?{pidx} OR channel_id LIKE ?{pidx} OR file_name LIKE ?{pidx} OR (freq_hz BETWEEN ?{lidx} AND ?{hidx}))"
+                    ));
+                    count_pvals.push(Box::new(pat));
+                    let cpidx = count_pvals.len();
+                    count_pvals.push(Box::new(lo));
+                    let clidx = count_pvals.len();
+                    count_pvals.push(Box::new(hi));
+                    let chidx = count_pvals.len();
+                    count_clauses.push(format!(
+                        "(channel_name LIKE ?{cpidx} OR channel_id LIKE ?{cpidx} OR file_name LIKE ?{cpidx} OR (freq_hz BETWEEN ?{clidx} AND ?{chidx}))"
+                    ));
+                } else {
+                    pvals.push(Box::new(pat.clone()));
+                    let idx = pvals.len();
+                    clauses.push(format!("(channel_name LIKE ?{idx} OR channel_id LIKE ?{idx} OR file_name LIKE ?{idx})"));
+                    count_pvals.push(Box::new(pat));
+                    let cidx = count_pvals.len();
+                    count_clauses.push(format!("(channel_name LIKE ?{cidx} OR channel_id LIKE ?{cidx} OR file_name LIKE ?{cidx})"));
+                }
+            } else {
+                pvals.push(Box::new(pat.clone()));
+                let idx = pvals.len();
+                clauses.push(format!("(channel_name LIKE ?{idx} OR channel_id LIKE ?{idx} OR file_name LIKE ?{idx})"));
+                count_pvals.push(Box::new(pat));
+                let cidx = count_pvals.len();
+                count_clauses.push(format!("(channel_name LIKE ?{cidx} OR channel_id LIKE ?{cidx} OR file_name LIKE ?{cidx})"));
+            }
+        }
+        if let Some(raw_before) = before_ts.map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(norm) = normalize_ts_cursor(raw_before) else {
+                return (Vec::new(), 0);
+            };
+            pvals.push(Box::new(norm));
+            clauses.push(format!("started_at < ?{}", pvals.len()));
+        }
+
+        let count_where = if count_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", count_clauses.join(" AND "))
+        };
+        let count_refs: Vec<&dyn rusqlite::ToSql> = count_pvals.iter().map(|b| b.as_ref()).collect();
+        let total: u64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM recordings {count_where}"),
+                count_refs.as_slice(),
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+            )
+            .unwrap_or(0);
+
+        let lim = limit.clamp(1, 5000) as i64;
+        let off = offset.min(5_000_000) as i64;
+        pvals.push(Box::new(lim));
+        let lim_idx = pvals.len();
+        pvals.push(Box::new(off));
+        let off_idx = pvals.len();
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {} ", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT id, channel_id, channel_name, device_id, freq_hz, mode, started_at, duration_secs, file_name
+             FROM recordings {where_sql}ORDER BY started_at DESC, id DESC LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+        );
+        let refs: Vec<&dyn rusqlite::ToSql> = pvals.iter().map(|b| b.as_ref()).collect();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(refs.as_slice(), |row| {
+                let mode_s: String = row.get(5)?;
+                let mode: DemodMode = serde_json::from_str(&mode_s).unwrap_or(DemodMode::Am);
+                let ts_str: String = row.get(6)?;
+                let started_at = DateTime::parse_from_rfc3339(&ts_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                Ok(RecordingEntry {
+                    id: row.get(0)?,
+                    channel_id: row.get(1)?,
+                    channel_name: row.get(2)?,
+                    device_id: row.get(3)?,
+                    freq_hz: row.get(4)?,
+                    mode,
+                    started_at,
+                    duration_secs: row.get::<_, f64>(7)? as f32,
+                    file_name: row.get(8)?,
+                    transcript: None,
+                })
+            }) {
+                for r in rows.flatten() {
+                    out.push(r);
+                }
+            }
+        }
+        (out, total)
     }
 
     /// Find the recording covering (or nearest within ±3.5s to) `(freq_hz, target_ts)`.
@@ -722,6 +1071,337 @@ impl Database {
             }
         }
         out
+    }
+
+    /// Full-database filtered ACARS / VDL2 full-text search with multi-term AND matching,
+    /// time-range filter, cursor/offset pagination, and exact total count.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_aviation_filtered(
+        &self,
+        since_secs: Option<i64>,
+        protocol: Option<&str>,
+        flight: Option<&str>,
+        q: Option<&str>,
+        before_ts: Option<&str>,
+        from_ts: Option<&str>,
+        to_ts: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> (Vec<AviationMessage>, u64) {
+        let conn = self.conn.lock();
+        let mut clauses: Vec<String> = Vec::new();
+        let mut pvals: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let mut count_clauses: Vec<String> = Vec::new();
+        let mut count_pvals: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+        if let Some(s) = since_secs.filter(|&s| s > 0) {
+            let c = fmt_utc(Utc::now() - Duration::seconds(s));
+            pvals.push(Box::new(c.clone()));
+            clauses.push(format!("timestamp >= ?{}", pvals.len()));
+            count_pvals.push(Box::new(c));
+            count_clauses.push(format!("timestamp >= ?{}", count_pvals.len()));
+        }
+        if let Some(proto) = protocol.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all")) {
+            let up = proto.to_ascii_uppercase();
+            pvals.push(Box::new(up.clone()));
+            clauses.push(format!("UPPER(protocol) = ?{}", pvals.len()));
+            count_pvals.push(Box::new(up));
+            count_clauses.push(format!("UPPER(protocol) = ?{}", count_pvals.len()));
+        }
+        if let Some(flt) = flight.map(str::trim).filter(|s| !s.is_empty()) {
+            let pat = escape_like(&flt.to_ascii_uppercase());
+            pvals.push(Box::new(pat.clone()));
+            clauses.push(format!("UPPER(COALESCE(flight, '')) LIKE ?{} ESCAPE '\\'", pvals.len()));
+            count_pvals.push(Box::new(pat));
+            count_clauses.push(format!("UPPER(COALESCE(flight, '')) LIKE ?{} ESCAPE '\\'", count_pvals.len()));
+        }
+        if let Some(search) = q.map(str::trim).filter(|s| !s.is_empty()) {
+            for term in search.split_whitespace().take(6) {
+                let pat = escape_like(term);
+                if let Ok(mhz) = term.parse::<f64>() {
+                    if (100.0..=200.0).contains(&mhz) {
+                        let hz = (mhz * 1_000_000.0).round() as i64;
+                        let lo = hz - 2_000;
+                        let hi = hz + 2_000;
+                        pvals.push(Box::new(pat.clone()));
+                        let pidx = pvals.len();
+                        pvals.push(Box::new(lo));
+                        let lidx = pvals.len();
+                        pvals.push(Box::new(hi));
+                        let hidx = pvals.len();
+                        clauses.push(format!(
+                            "(COALESCE(flight, '') LIKE ?{pidx} ESCAPE '\\' OR COALESCE(tail, '') LIKE ?{pidx} ESCAPE '\\' OR COALESCE(label, '') LIKE ?{pidx} ESCAPE '\\' OR text LIKE ?{pidx} ESCAPE '\\' OR channel_id LIKE ?{pidx} ESCAPE '\\' OR (freq_hz BETWEEN ?{lidx} AND ?{hidx}))"
+                        ));
+                        count_pvals.push(Box::new(pat));
+                        let cpidx = count_pvals.len();
+                        count_pvals.push(Box::new(lo));
+                        let clidx = count_pvals.len();
+                        count_pvals.push(Box::new(hi));
+                        let chidx = count_pvals.len();
+                        count_clauses.push(format!(
+                            "(COALESCE(flight, '') LIKE ?{cpidx} ESCAPE '\\' OR COALESCE(tail, '') LIKE ?{cpidx} ESCAPE '\\' OR COALESCE(label, '') LIKE ?{cpidx} ESCAPE '\\' OR text LIKE ?{cpidx} ESCAPE '\\' OR channel_id LIKE ?{cpidx} ESCAPE '\\' OR (freq_hz BETWEEN ?{clidx} AND ?{chidx}))"
+                        ));
+                        continue;
+                    }
+                }
+                pvals.push(Box::new(pat.clone()));
+                let idx = pvals.len();
+                clauses.push(format!(
+                    "(COALESCE(flight, '') LIKE ?{idx} ESCAPE '\\' OR COALESCE(tail, '') LIKE ?{idx} ESCAPE '\\' OR COALESCE(label, '') LIKE ?{idx} ESCAPE '\\' OR text LIKE ?{idx} ESCAPE '\\' OR channel_id LIKE ?{idx} ESCAPE '\\')"
+                ));
+                count_pvals.push(Box::new(pat));
+                let cidx = count_pvals.len();
+                count_clauses.push(format!(
+                    "(COALESCE(flight, '') LIKE ?{cidx} ESCAPE '\\' OR COALESCE(tail, '') LIKE ?{cidx} ESCAPE '\\' OR COALESCE(label, '') LIKE ?{cidx} ESCAPE '\\' OR text LIKE ?{cidx} ESCAPE '\\' OR channel_id LIKE ?{cidx} ESCAPE '\\')"
+                ));
+            }
+        }
+        if let Some(raw_from) = from_ts.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(norm) = normalize_ts_cursor(raw_from) {
+                pvals.push(Box::new(norm.clone()));
+                clauses.push(format!("timestamp >= ?{}", pvals.len()));
+                count_pvals.push(Box::new(norm));
+                count_clauses.push(format!("timestamp >= ?{}", count_pvals.len()));
+            }
+        }
+        if let Some(raw_to) = to_ts.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(norm) = normalize_ts_cursor(raw_to) {
+                pvals.push(Box::new(norm.clone()));
+                clauses.push(format!("timestamp <= ?{}", pvals.len()));
+                count_pvals.push(Box::new(norm));
+                count_clauses.push(format!("timestamp <= ?{}", count_pvals.len()));
+            }
+        }
+        if let Some(raw_before) = before_ts.map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(norm) = normalize_ts_cursor(raw_before) else {
+                return (Vec::new(), 0);
+            };
+            pvals.push(Box::new(norm));
+            clauses.push(format!("timestamp < ?{}", pvals.len()));
+        }
+
+        let count_where = if count_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", count_clauses.join(" AND "))
+        };
+        let count_refs: Vec<&dyn rusqlite::ToSql> = count_pvals.iter().map(|b| b.as_ref()).collect();
+        let total: u64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM aviation_msgs {count_where}"),
+                count_refs.as_slice(),
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+            )
+            .unwrap_or(0);
+
+        let lim = limit.clamp(1, 2000) as i64;
+        let off = offset.min(5_000_000) as i64;
+        pvals.push(Box::new(lim));
+        let lim_idx = pvals.len();
+        pvals.push(Box::new(off));
+        let off_idx = pvals.len();
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {} ", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT id, protocol, channel_id, freq_hz, timestamp, tail, flight, label, text, signal_db
+             FROM aviation_msgs {where_sql}ORDER BY timestamp DESC, id DESC LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+        );
+        let refs: Vec<&dyn rusqlite::ToSql> = pvals.iter().map(|b| b.as_ref()).collect();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(refs.as_slice(), |row| {
+                let ts_str: String = row.get(4)?;
+                let timestamp = DateTime::parse_from_rfc3339(&ts_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                Ok(AviationMessage {
+                    id: row.get(0)?,
+                    protocol: row.get(1)?,
+                    channel_id: row.get(2)?,
+                    freq_hz: row.get(3)?,
+                    timestamp,
+                    tail: row.get(5)?,
+                    flight: row.get(6)?,
+                    label: row.get(7)?,
+                    text: row.get(8)?,
+                    signal_db: row.get::<_, Option<f64>>(9)?.map(|v| v as f32),
+                })
+            }) {
+                for r in rows.flatten() {
+                    out.push(r);
+                }
+            }
+        }
+        (out, total)
+    }
+
+    /// Global database statistics for the full-DB explorer UI.
+    pub fn db_stats(&self) -> serde_json::Value {
+        let conn = self.conn.lock();
+        let transcripts: u64 = conn
+            .query_row("SELECT COUNT(*) FROM transcripts", [], |r| Ok(r.get::<_, i64>(0)?.max(0) as u64))
+            .unwrap_or(0);
+        let recordings: u64 = conn
+            .query_row("SELECT COUNT(*) FROM recordings", [], |r| Ok(r.get::<_, i64>(0)?.max(0) as u64))
+            .unwrap_or(0);
+        let aviation_msgs: u64 = conn
+            .query_row("SELECT COUNT(*) FROM aviation_msgs", [], |r| Ok(r.get::<_, i64>(0)?.max(0) as u64))
+            .unwrap_or(0);
+        let llm_logs: u64 = conn
+            .query_row("SELECT COUNT(*) FROM llm_logs", [], |r| Ok(r.get::<_, i64>(0)?.max(0) as u64))
+            .unwrap_or(0);
+        let distinct_flights: u64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT flt) FROM (
+                    SELECT UPPER(TRIM(flight)) AS flt FROM transcripts WHERE flight IS NOT NULL AND TRIM(flight) != ''
+                    UNION
+                    SELECT UPPER(TRIM(flight)) AS flt FROM aviation_msgs WHERE flight IS NOT NULL AND TRIM(flight) != ''
+                )",
+                [],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+            )
+            .unwrap_or(0);
+        let earliest_ts: Option<String> = conn
+            .query_row("SELECT MIN(timestamp) FROM transcripts", [], |r| r.get(0))
+            .ok()
+            .flatten();
+        let latest_ts: Option<String> = conn
+            .query_row("SELECT MAX(timestamp) FROM transcripts", [], |r| r.get(0))
+            .ok()
+            .flatten();
+        serde_json::json!({
+            "transcripts": transcripts,
+            "recordings": recordings,
+            "aviation_msgs": aviation_msgs,
+            "llm_logs": llm_logs,
+            "distinct_flights": distinct_flights,
+            "earliest_ts": earliest_ts,
+            "latest_ts": latest_ts,
+        })
+    }
+
+    /// Paginated distinct-flight directory across the entire SQLite database (transcripts + ACARS/VDL2).
+    pub fn query_flights_history(
+        &self,
+        q: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> (Vec<serde_json::Value>, u64) {
+        let conn = self.conn.lock();
+        let search = q.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_ascii_uppercase());
+        let like_pat = search.as_deref().map(escape_like);
+        let mut by_flight: std::collections::HashMap<String, (u64, u64, String, String, String)> =
+            std::collections::HashMap::new();
+
+        let tr_sql = if like_pat.is_some() {
+            "SELECT flight, timestamp, channel_name, text FROM transcripts WHERE flight IS NOT NULL AND TRIM(flight) != '' AND UPPER(flight) LIKE ?1 ESCAPE '\\'"
+        } else {
+            "SELECT flight, timestamp, channel_name, text FROM transcripts WHERE flight IS NOT NULL AND TRIM(flight) != ''"
+        };
+        if let Ok(mut stmt) = conn.prepare(tr_sql) {
+            let mut collect_tr = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            };
+            let rows_vec: Vec<_> = if let Some(ref pat) = like_pat {
+                stmt.query_map(params![pat], &mut collect_tr).map(|it| it.flatten().collect()).unwrap_or_default()
+            } else {
+                stmt.query_map([], &mut collect_tr).map(|it| it.flatten().collect()).unwrap_or_default()
+            };
+            for (flt_csv, ts, ch, txt) in rows_vec {
+                for part in flt_csv.split(',') {
+                    let code = part.trim().to_ascii_uppercase();
+                    if code.len() < 3 {
+                        continue;
+                    }
+                    if let Some(ref pat) = search {
+                        if !code.contains(pat.as_str()) {
+                            continue;
+                        }
+                    }
+                    let e = by_flight
+                        .entry(code)
+                        .or_insert_with(|| (0, 0, String::new(), String::new(), String::new()));
+                    e.0 += 1;
+                    if ts > e.2 {
+                        e.2 = ts.clone();
+                        e.3 = ch.clone();
+                        e.4 = txt.clone();
+                    }
+                }
+            }
+        }
+        let av_sql = if like_pat.is_some() {
+            "SELECT flight, timestamp, protocol, text FROM aviation_msgs WHERE flight IS NOT NULL AND TRIM(flight) != '' AND UPPER(flight) LIKE ?1 ESCAPE '\\'"
+        } else {
+            "SELECT flight, timestamp, protocol, text FROM aviation_msgs WHERE flight IS NOT NULL AND TRIM(flight) != ''"
+        };
+        if let Ok(mut stmt) = conn.prepare(av_sql) {
+            let mut collect_av = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            };
+            let rows_vec: Vec<_> = if let Some(ref pat) = like_pat {
+                stmt.query_map(params![pat], &mut collect_av).map(|it| it.flatten().collect()).unwrap_or_default()
+            } else {
+                stmt.query_map([], &mut collect_av).map(|it| it.flatten().collect()).unwrap_or_default()
+            };
+            for (flt, ts, proto, txt) in rows_vec {
+                let code = flt.trim().to_ascii_uppercase();
+                if code.len() < 3 {
+                    continue;
+                }
+                if let Some(ref pat) = search {
+                    if !code.contains(pat.as_str()) {
+                        continue;
+                    }
+                }
+                let e = by_flight
+                    .entry(code)
+                    .or_insert_with(|| (0, 0, String::new(), String::new(), String::new()));
+                e.1 += 1;
+                if ts > e.2 {
+                    e.2 = ts;
+                    e.3 = proto;
+                    e.4 = txt;
+                }
+            }
+        }
+
+        let mut items: Vec<(String, u64, u64, String, String, String)> = by_flight
+            .into_iter()
+            .map(|(k, (tc, ac, ts, ch, txt))| (k, tc, ac, ts, ch, txt))
+            .collect();
+        items.sort_by(|a, b| b.3.cmp(&a.3));
+        let total = items.len() as u64;
+        let lim = limit.clamp(1, 500);
+        let page: Vec<serde_json::Value> = items
+            .into_iter()
+            .skip(offset)
+            .take(lim)
+            .map(|(flight, tr_count, av_count, last_ts, last_channel, last_text)| {
+                serde_json::json!({
+                    "flight": flight,
+                    "tr_count": tr_count,
+                    "av_count": av_count,
+                    "last_ts": last_ts,
+                    "last_channel": last_channel,
+                    "last_text": last_text,
+                })
+            })
+            .collect();
+        (page, total)
     }
 
     /// Enforce maximum disk usage for `recordings_dir` by deleting the oldest `.wav` files first (FIFO).
